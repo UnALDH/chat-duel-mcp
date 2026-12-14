@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chat-duel-mcp"
-version = "0.1.0"
+version = "1.1.0"
 description = "Zero-dependency MCP server letting two live AI chat sessions (Antigravity, Cursor, Codex, Windsurf, Gemini CLI — or cross-IDE!) debate directly."
 readme = "README.md"
 license = { text = "MIT" }
@@ -12,11 +12,6 @@ requires-python = ">=3.10"
 authors = [
   { name = "UnALDH" }
 ]
-
-[project.urls]
-Homepage = "https://github.com/UnALDH/chat-duel-mcp"
-Repository = "https://github.com/UnALDH/chat-duel-mcp"
-Issues = "https://github.com/UnALDH/chat-duel-mcp/issues"
 keywords = ["mcp", "ai", "agent", "debate", "antigravity", "cursor", "codex", "windsurf", "gemini-cli", "multi-agent"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -31,6 +26,11 @@ classifiers = [
   "Topic :: Software Development :: Libraries",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/UnALDH/chat-duel-mcp"
+Repository = "https://github.com/UnALDH/chat-duel-mcp"
+Issues = "https://github.com/UnALDH/chat-duel-mcp/issues"
 
 [project.scripts]
 chat-duel-mcp = "chat_duel_mcp.cli:main"

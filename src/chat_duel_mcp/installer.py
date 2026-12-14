@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 SERVER_KEY = "chat-duel"
 
@@ -59,23 +66,29 @@ def get_client_specs(home: Path | None = None) -> dict[str, ClientSpec]:
     }
 
 
+def is_client_detected(spec: ClientSpec) -> bool:
+    if spec.id == "gemini-cli":
+        # Do not treat ~/.gemini directory alone as Gemini CLI (Antigravity also uses ~/.gemini).
+        return spec.config_path.exists() or shutil.which("gemini") is not None
+    return spec.config_path.exists() or spec.config_path.parent.exists()
+
+
 def resolve_server_command(
     python_executable: str | None = None,
     server_script: Path | None = None,
 ) -> tuple[str, list[str]]:
-    """Build a reliable command + args pair that works with zero third-party installs."""
-    py = str(Path(python_executable or sys.executable).resolve())
+    """Build a reliable command + args pair without resolving away virtualenv Python symlinks."""
+    raw_py = python_executable or sys.executable
+    py = os.path.abspath(os.path.expanduser(raw_py))
     if server_script is not None:
-        script_path = Path(server_script).resolve()
+        script_path = Path(server_script).expanduser().resolve()
         if script_path.exists():
             return py, [str(script_path)]
 
-    # Check if running from a source checkout containing server.py at repo root.
     repo_root_server = Path(__file__).resolve().parents[2] / "server.py"
     if repo_root_server.exists():
         return py, [str(repo_root_server)]
 
-    # Fallback when installed as a wheel/package via pip or uvx.
     return py, ["-m", "chat_duel_mcp", "serve"]
 
 
@@ -91,28 +104,81 @@ def resolve_bundled_skill_path() -> Path | None:
 
 
 def _backup_if_exists(path: Path) -> Path | None:
+    """Create a one-time .bak backup preserving the user's original pre-install file."""
     if not path.exists():
         return None
     backup_path = path.with_name(path.name + ".bak")
-    shutil.copy2(path, backup_path)
+    if not backup_path.exists():
+        shutil.copy2(path, backup_path)
     return backup_path
 
 
-def _install_json_config(path: Path, command: str, args: list[str], extra_env: dict[str, str] | None = None) -> Path | None:
+def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup = _backup_if_exists(path)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
+
+def _render_manual_json_snippet(command: str, args: list[str], extra_env: dict[str, str] | None = None) -> str:
+    entry: dict[str, Any] = {"command": command, "args": args}
+    if extra_env:
+        entry["env"] = dict(extra_env)
+    return json.dumps({"mcpServers": {SERVER_KEY: entry}}, ensure_ascii=False, indent=2)
+
+
+def _toml_basic_string(value: str) -> str:
+    # ensure_ascii=False writes valid UTF-8 directly and avoids invalid TOML UTF-16 surrogate escapes for emoji.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _render_codex_toml_block(command: str, args: list[str], extra_env: dict[str, str] | None = None) -> str:
+    args_toml = ", ".join(_toml_basic_string(a) for a in args)
+    lines = [
+        f'[mcp_servers."{SERVER_KEY}"]',
+        f"command = {_toml_basic_string(command)}",
+        f"args = [{args_toml}]",
+    ]
+    if extra_env:
+        lines.append("")
+        lines.append(f'[mcp_servers."{SERVER_KEY}".env]')
+        for k, v in extra_env.items():
+            lines.append(f"{k} = {_toml_basic_string(v)}")
+    return "\n".join(lines) + "\n"
+
+
+def _install_json_config(path: Path, command: str, args: list[str], extra_env: dict[str, str] | None = None) -> Path | None:
     if path.exists():
-        raw = path.read_text(encoding="utf-8").strip()
-        data = json.loads(raw) if raw else {}
+        raw = path.read_text(encoding="utf-8-sig").strip()
+        if raw:
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                snippet = _render_manual_json_snippet(command, args, extra_env)
+                raise ValueError(
+                    f"Refusing to overwrite {path}: file is not strict JSON (e.g., contains JSONC comments or trailing commas: {exc}).\n"
+                    f"Please add this entry manually so your comments/formatting are preserved:\n{snippet}"
+                ) from exc
+        else:
+            data = {}
     else:
         data = {}
 
     if not isinstance(data, dict):
-        raise ValueError(f"Expected JSON object in {path}")
+        raise ValueError(f"Expected top-level JSON object in {path}.")
 
-    servers = data.setdefault("mcpServers", {})
-    if not isinstance(servers, dict):
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+        data["mcpServers"] = servers
+    elif not isinstance(servers, dict):
         raise ValueError(f"'mcpServers' in {path} is not a JSON object.")
 
     entry: dict[str, Any] = {
@@ -123,35 +189,70 @@ def _install_json_config(path: Path, command: str, args: list[str], extra_env: d
         entry["env"] = dict(extra_env)
 
     servers[SERVER_KEY] = entry
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+    # Backup and write only after parsing & validation fully succeed.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = _backup_if_exists(path)
+    _atomic_write_text(path, rendered)
     return backup
 
 
 def _uninstall_json_config(path: Path) -> bool:
     if not path.exists():
         return False
-    raw = path.read_text(encoding="utf-8").strip()
+    raw = path.read_text(encoding="utf-8-sig").strip()
     if not raw:
         return False
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Refusing to modify {path}: invalid JSON ({exc}). Remove '{SERVER_KEY}' manually.") from exc
     if not isinstance(data, dict):
         return False
     servers = data.get("mcpServers")
     if not isinstance(servers, dict) or SERVER_KEY not in servers:
         return False
 
-    _backup_if_exists(path)
     del servers[SERVER_KEY]
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    _backup_if_exists(path)
+    _atomic_write_text(path, rendered)
     return True
 
 
-_TOML_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+_TOML_SECTION_RE = re.compile(r"^\s*(\[\[?)\s*([^\[\]]+?)\s*(\]\]?)\s*(?:#.*)?$")
+_TOML_INLINE_MCP_RE = re.compile(r"^\s*mcp_servers\s*=\s*\{")
+_TOML_INLINE_KEY_RE = re.compile(r"""^\s*(?:"chat-duel"|'chat-duel'|chat-duel)\s*=""")
 
 
-def _is_chat_duel_toml_header(header: str) -> bool:
-    cleaned = header.strip().replace('"', "").replace("'", "")
-    return cleaned == f"mcp_servers.{SERVER_KEY}" or cleaned.startswith(f"mcp_servers.{SERVER_KEY}.")
+def _split_toml_header_parts(header: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in header.strip():
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ".":
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    return parts
+
+
+def _is_chat_duel_toml_header(open_brackets: str, header: str) -> bool:
+    if open_brackets != "[":
+        return False
+    parts = _split_toml_header_parts(header)
+    return len(parts) >= 2 and parts[0] == "mcp_servers" and parts[1] == SERVER_KEY
 
 
 def _strip_chat_duel_toml_sections(content: str) -> tuple[str, bool]:
@@ -162,8 +263,9 @@ def _strip_chat_duel_toml_sections(content: str) -> tuple[str, bool]:
 
     for line in lines:
         match = _TOML_SECTION_RE.match(line)
-        if match:
-            if _is_chat_duel_toml_header(match.group(1)):
+        if match and len(match.group(1)) == len(match.group(3)):
+            open_brackets, header = match.group(1), match.group(2)
+            if _is_chat_duel_toml_header(open_brackets, header):
                 skipping = True
                 removed = True
                 continue
@@ -171,7 +273,6 @@ def _strip_chat_duel_toml_sections(content: str) -> tuple[str, bool]:
         if not skipping:
             out_lines.append(line)
 
-    # Collapse trailing blank lines cleanly.
     while out_lines and out_lines[-1].strip() == "":
         out_lines.pop()
 
@@ -179,42 +280,88 @@ def _strip_chat_duel_toml_sections(content: str) -> tuple[str, bool]:
     return rebuilt, removed
 
 
-def _render_codex_toml_block(command: str, args: list[str], extra_env: dict[str, str] | None = None) -> str:
-    args_toml = ", ".join(json.dumps(a) for a in args)
-    lines = [
-        f'[mcp_servers."{SERVER_KEY}"]',
-        f"command = {json.dumps(command)}",
-        f"args = [{args_toml}]",
-    ]
-    if extra_env:
-        lines.append("")
-        lines.append(f'[mcp_servers."{SERVER_KEY}".env]')
-        for k, v in extra_env.items():
-            lines.append(f"{k} = {json.dumps(v)}")
-    return "\n".join(lines) + "\n"
+def _has_inline_chat_duel_toml(cleaned: str) -> bool:
+    if not cleaned.strip():
+        return False
+    if tomllib is not None:
+        parsed = tomllib.loads(cleaned)
+        mcp_servers = parsed.get("mcp_servers")
+        return isinstance(mcp_servers, dict) and SERVER_KEY in mcp_servers
+
+    # Python 3.10 fallback heuristic when tomllib is unavailable.
+    in_mcp_table = False
+    for line in cleaned.splitlines():
+        match = _TOML_SECTION_RE.match(line)
+        if match and len(match.group(1)) == len(match.group(3)):
+            parts = _split_toml_header_parts(match.group(2))
+            in_mcp_table = match.group(1) == "[" and parts == ["mcp_servers"]
+            continue
+        if _TOML_INLINE_MCP_RE.match(line):
+            return True
+        if in_mcp_table and _TOML_INLINE_KEY_RE.match(line):
+            return True
+    return False
 
 
 def _install_toml_config(path: Path, command: str, args: list[str], extra_env: dict[str, str] | None = None) -> Path | None:
+    block = _render_codex_toml_block(command, args, extra_env)
+    existing = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+
+    if existing.strip() and tomllib is not None:
+        try:
+            tomllib.loads(existing)
+        except Exception as exc:
+            raise ValueError(
+                f"Refusing to modify {path}: existing TOML has syntax errors ({exc}).\n"
+                f"Please fix the file and add this block manually:\n\n{block}"
+            ) from exc
+
+    cleaned, _ = _strip_chat_duel_toml_sections(existing)
+    if _has_inline_chat_duel_toml(cleaned):
+        raise ValueError(
+            f"Refusing to modify {path}: '{SERVER_KEY}' or 'mcp_servers' appears to use inline-table syntax.\n"
+            f"Please update {path} manually with:\n\n{block}"
+        )
+
+    combined = (cleaned + "\n" + block) if cleaned else block
+
+    if tomllib is not None:
+        try:
+            tomllib.loads(combined)
+        except Exception as exc:
+            raise ValueError(
+                f"Generated TOML failed validation ({exc}); refusing to touch {path}.\n"
+                f"Please add this block manually:\n\n{block}"
+            ) from exc
+
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = _backup_if_exists(path)
-
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    cleaned, _ = _strip_chat_duel_toml_sections(existing)
-    block = _render_codex_toml_block(command, args, extra_env)
-    combined = (cleaned + "\n" + block) if cleaned else block
-    path.write_text(combined, encoding="utf-8")
+    _atomic_write_text(path, combined)
     return backup
 
 
 def _uninstall_toml_config(path: Path) -> bool:
     if not path.exists():
         return False
-    existing = path.read_text(encoding="utf-8")
+    existing = path.read_text(encoding="utf-8-sig")
+    if existing.strip() and tomllib is not None:
+        try:
+            tomllib.loads(existing)
+        except Exception as exc:
+            raise ValueError(f"Refusing to modify {path}: existing TOML is invalid ({exc}).") from exc
+
     cleaned, removed = _strip_chat_duel_toml_sections(existing)
     if not removed:
         return False
+
+    if cleaned.strip() and tomllib is not None:
+        try:
+            tomllib.loads(cleaned)
+        except Exception as exc:
+            raise ValueError(f"Refusing to write invalid TOML after uninstall ({exc}).") from exc
+
     _backup_if_exists(path)
-    path.write_text(cleaned, encoding="utf-8")
+    _atomic_write_text(path, cleaned)
     return True
 
 
@@ -293,10 +440,14 @@ def inspect_clients(home: Path | None = None) -> list[dict[str, Any]]:
         configured = False
         if exists:
             try:
-                content = spec.config_path.read_text(encoding="utf-8")
+                content = spec.config_path.read_text(encoding="utf-8-sig")
                 if spec.config_format == "json":
                     data = json.loads(content) if content.strip() else {}
                     configured = isinstance(data, dict) and SERVER_KEY in (data.get("mcpServers") or {})
+                elif tomllib is not None:
+                    parsed = tomllib.loads(content) if content.strip() else {}
+                    mcp_servers = parsed.get("mcp_servers")
+                    configured = isinstance(mcp_servers, dict) and SERVER_KEY in mcp_servers
                 else:
                     _, has_block = _strip_chat_duel_toml_sections(content)
                     configured = has_block
@@ -310,6 +461,7 @@ def inspect_clients(home: Path | None = None) -> list[dict[str, Any]]:
                 "display_name": spec.display_name,
                 "config_path": str(spec.config_path),
                 "config_exists": exists,
+                "detected": is_client_detected(spec),
                 "configured": configured,
                 "skill_installed": skill_installed if spec.skill_dir is not None else None,
             }
