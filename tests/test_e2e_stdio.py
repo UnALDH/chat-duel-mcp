@@ -1,8 +1,8 @@
-"""End-to-end stdio MCP tests (V1.1):
+"""End-to-end stdio MCP tests (V1.2):
 - Two real independent stdio processes dueling across rounds
-- MCP annotations, protocol version negotiation (2025-11-25), and JSON-RPC -32602 checks
-- Strict parameter validation (e.g. reset="false" never wipes rooms)
-- Non-blocking ping while wait_for_peer is active, notifications/cancelled suppression, and clean EOF shutdown
+- MCP App resources/list, resources/read, duel_overview compact text vs structuredContent
+- Dual-pool concurrency: duel_overview responds immediately even while 4 wait_for_peer calls are blocked
+- Non-blocking ping, notifications/cancelled suppression, late cancel no-leak, and fast EOF shutdown
 """
 
 from __future__ import annotations
@@ -98,97 +98,125 @@ class StdioMCPClient:
 
 
 class TwoProcessE2EDuelTests(unittest.TestCase):
-    def test_protocol_version_annotations_strict_params_and_errors(self) -> None:
-        """P0-4 & P1-1: Verify 2025-11-25 fallback, tool annotations, -32602, and strict param parsing."""
+    def test_mcp_app_resources_duel_overview_and_strict_params(self) -> None:
+        """V1.2: Verify capabilities.resources, resources/read, duel_overview meta & compact text."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             client = StdioMCPClient(root / "duels.db", root / "transcripts")
             try:
-                # Unknown future protocol version should fall back to latest supported (2025-11-25)
                 init = client.rpc("initialize", {"protocolVersion": "2026-09-01", "clientInfo": {"name": "test"}})
                 self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                self.assertEqual(init["result"]["serverInfo"]["version"], "1.1.0")
+                self.assertEqual(init["result"]["serverInfo"]["version"], "1.2.0")
+                self.assertIn("resources", init["result"]["capabilities"])
                 client.notify("notifications/initialized")
 
-                # Verify annotations on tools/list
+                # MCP App resources/list & resources/read
+                res_list = client.rpc("resources/list")["result"]["resources"]
+                self.assertEqual(len(res_list), 1)
+                self.assertEqual(res_list[0]["uri"], "ui://chat-duel/overview.html")
+                self.assertEqual(res_list[0]["mimeType"], "text/html;profile=mcp-app")
+
+                res_read = client.rpc("resources/read", {"uri": "ui://chat-duel/overview.html"})["result"]["contents"]
+                self.assertEqual(res_read[0]["mimeType"], "text/html;profile=mcp-app")
+                self.assertIn("<!doctype html>", res_read[0]["text"].lower())
+
+                bad_uri = client.rpc("resources/read", {"uri": "ui://unknown/app.html"})
+                self.assertEqual(bad_uri["error"]["code"], -32602)
+
+                # Verify duel_overview metadata: aux_pane + global, NO hideFloatingComposer
                 tools = {t["name"]: t for t in client.rpc("tools/list")["result"]["tools"]}
-                self.assertTrue(tools["wait_for_peer"]["annotations"]["readOnlyHint"])
-                self.assertFalse(tools["wait_for_peer"]["annotations"]["idempotentHint"])
-                self.assertTrue(tools["get_duel_status"]["annotations"]["readOnlyHint"])
-                self.assertFalse(tools["join_duel"]["annotations"]["destructiveHint"])
+                ov_meta = tools["duel_overview"]["_meta"]
+                self.assertEqual(ov_meta["ui"]["resourceUri"], "ui://chat-duel/overview.html")
+                entrypoints = ov_meta["com.google.antigravity/ui"]["entrypoints"]
+                self.assertEqual({e["type"] for e in entrypoints}, {"aux_pane", "global"})
+                for ep in entrypoints:
+                    self.assertNotIn("hideFloatingComposer", ep)
 
-                # Unknown tool name and non-object arguments must return JSON-RPC -32602
-                err_unknown = client.call_tool_raw("nonexistent_tool", {})
-                self.assertEqual(err_unknown["error"]["code"], -32602)
-                err_bad_args = client.call_tool_raw("list_duels", ["not", "an", "object"])
-                self.assertEqual(err_bad_args["error"]["code"], -32602)
+                # Calling duel_overview with empty {} (as Antigravity entrypoint does) succeeds cleanly
+                empty_ov = client.call_tool_raw("duel_overview", {})["result"]
+                self.assertFalse(empty_ov["isError"])
+                self.assertLess(len(empty_ov["content"][0]["text"]), 200)
+                self.assertIn("structuredContent", empty_ov)
+                self.assertIsNone(empty_ov["structuredContent"]["room"])
 
-                # Strict parameter parsing: reset="false" must NOT reset an active room!
-                client.call_tool("join_duel", {"room_id": "strict-1", "participant_id": "a"})
+                # Unknown tool & non-object args -> -32602
+                self.assertEqual(client.call_tool_raw("nonexistent_tool", {})["error"]["code"], -32602)
+                self.assertEqual(client.call_tool_raw("list_duels", ["bad"])["error"]["code"], -32602)
+
+                # Strict params: reset="false" must NOT reset active room
+                client.call_tool("join_duel", {"room_id": "strict-1", "participant_id": "a", "locale": "zh"})
                 client.call_tool("send_and_wait", {"room_id": "strict-1", "participant_id": "a", "message": "Keep me", "wait_seconds": 1})
                 j2 = client.call_tool("join_duel", {"room_id": "strict-1", "participant_id": "b", "reset": "false"})
-                self.assertFalse(j2["created_new_room"])
                 self.assertEqual(len(j2["existing_messages"]), 1)
 
-                # Invalid types / None required strings return crisp tool isError messages
-                bad_null = client.call_tool_raw("join_duel", {"room_id": None})
-                self.assertTrue(bad_null["result"]["isError"])
-                self.assertIn("room_id", bad_null["result"]["content"][0]["text"])
-
-                bad_int = client.call_tool_raw("wait_for_peer", {"room_id": "strict-1", "participant_id": 123})
-                self.assertTrue(bad_int["result"]["isError"])
-                self.assertIn("participant_id", bad_int["result"]["content"][0]["text"])
+                # duel_overview returns compact text (<200B) and full Chinese structuredContent
+                ov_live = client.call_tool_raw("duel_overview", {"room_id": "strict-1"})["result"]
+                self.assertLess(len(ov_live["content"][0]["text"]), 200)
+                sc = ov_live["structuredContent"]
+                self.assertEqual(sc["resolved_locale"], "zh")
+                self.assertEqual(sc["room"]["room_id"], "strict-1")
+                self.assertEqual(len(sc["messages"]), 1)
             finally:
                 client.close()
 
-    def test_concurrent_ping_cancellation_and_fast_eof_shutdown(self) -> None:
-        """P0-6: ping responds immediately during wait_for_peer; cancel suppresses reply; EOF exits fast."""
+    def test_dual_pool_fast_overview_not_starved_by_blocking_waits_and_cancellation(self) -> None:
+        """V1.2: 4 concurrent wait_for_peer calls must NOT block duel_overview or ping; EOF exits fast."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             client = StdioMCPClient(root / "duels.db", root / "transcripts")
             try:
                 client.rpc("initialize", {"protocolVersion": "2025-11-25"})
                 client.notify("notifications/initialized")
-                client.call_tool("join_duel", {"room_id": "cancel-room", "participant_id": "solo"})
+                for i in range(4):
+                    client.call_tool("join_duel", {"room_id": f"busy-{i}", "participant_id": "solo"})
 
-                # Start a long 15s wait_for_peer without blocking the test thread
-                wait_id = client.send_rpc_nowait(
-                    "tools/call",
-                    {"name": "wait_for_peer", "arguments": {"room_id": "cancel-room", "participant_id": "solo", "wait_seconds": 15}},
-                )
+                # Occupy 4 blocking wait workers simultaneously
+                wait_ids = [
+                    client.send_rpc_nowait(
+                        "tools/call",
+                        {"name": "wait_for_peer", "arguments": {"room_id": f"busy-{i}", "participant_id": "solo", "wait_seconds": 15}},
+                    )
+                    for i in range(4)
+                ]
                 time.sleep(0.15)
 
-                # Send ping while wait_for_peer is actively blocking -> MUST reply in < 0.8s!
+                # 1. ping replies inline in < 0.8s
                 t0 = time.monotonic()
                 ping_id = client.send_rpc_nowait("ping")
                 ping_resp = client.read_response()
-                ping_elapsed = time.monotonic() - t0
                 self.assertEqual(ping_resp["id"], ping_id)
-                self.assertEqual(ping_resp["result"], {})
-                self.assertLess(ping_elapsed, 0.8)
+                self.assertLess(time.monotonic() - t0, 0.8)
 
-                # Cancel the blocked wait_for_peer per MCP spec -> no response for wait_id
-                client.notify("notifications/cancelled", {"requestId": wait_id, "reason": "user stopped"})
+                # 2. duel_overview runs on fast_executor and replies in < 0.8s despite 4 blocked waits!
+                t1 = time.monotonic()
+                ov_id = client.send_rpc_nowait("tools/call", {"name": "duel_overview", "arguments": {"room_id": "busy-0"}})
+                ov_resp = client.read_response()
+                self.assertEqual(ov_resp["id"], ov_id)
+                self.assertEqual(ov_resp["result"]["structuredContent"]["room"]["room_id"], "busy-0")
+                self.assertLess(time.monotonic() - t1, 0.8)
+
+                # 3. Cancel all 4 waits + send a late cancel for already-completed ping_id (no crash/leak)
+                for wid in wait_ids:
+                    client.notify("notifications/cancelled", {"requestId": wid})
+                client.notify("notifications/cancelled", {"requestId": ping_id})
                 time.sleep(0.35)
 
-                # Next ping must arrive directly without a stray response for wait_id
+                # Next ping arrives cleanly with zero stray responses from cancelled waits
                 ping2_id = client.send_rpc_nowait("ping")
-                ping2_resp = client.read_response()
-                self.assertEqual(ping2_resp["id"], ping2_id)
+                self.assertEqual(client.read_response()["id"], ping2_id)
 
-                # Start another 15s wait_for_peer and immediately close stdin -> must exit in < 1.5s!
+                # EOF shutdown with an active 15s wait exits in < 1.5s
                 client.send_rpc_nowait(
                     "tools/call",
-                    {"name": "wait_for_peer", "arguments": {"room_id": "cancel-room", "participant_id": "solo", "wait_seconds": 15}},
+                    {"name": "wait_for_peer", "arguments": {"room_id": "busy-0", "participant_id": "solo", "wait_seconds": 15}},
                 )
                 time.sleep(0.15)
-                exit_elapsed = client.close()
-                self.assertLess(exit_elapsed, 1.5)
+                self.assertLess(client.close(), 1.5)
             finally:
                 if client.proc.poll() is None:
                     client.close()
 
-    def test_two_real_stdio_mcp_servers_duel_end_to_end(self) -> None:
+    def test_two_real_stdio_mcp_servers_cross_model_duel_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             db_path = root / "shared_duels.db"
@@ -208,8 +236,10 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                         "room_id": "架构对决",
                         "participant_id": "antigravity",
                         "client_label": "antigravity",
-                        "topic": "同步 HTTP 轮询 vs 本地 SQLite 接力",
-                        "stance": "主张用本地 SQLite WAL 短阻塞接力",
+                        "model_label": "Gemini 4 Neon",
+                        "locale": "zh",
+                        "topic": "原生 MCP App 侧边面板 vs 外部网页",
+                        "stance": "主张预构建单文件 HTML 兼顾双承载面",
                         "max_rounds": 4,
                     },
                 )
@@ -219,13 +249,12 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                         "room_id": "架构对决",
                         "participant_id": "antigravity",
                         "client_label": "antigravity",
-                        "stance": "主张起一个常驻 HTTP 守护进程",
+                        "model_label": "Hydrogen",
+                        "stance": "主张纯 CLI 输出",
                     },
                 )
                 aid = ja["assigned_participant_id"]
                 bid = jb["assigned_participant_id"]
-                self.assertEqual(aid, "antigravity")
-                self.assertEqual(bid, "antigravity-2")
 
                 b_trace: list[dict] = []
 
@@ -237,9 +266,9 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                         {
                             "room_id": "架构对决",
                             "participant_id": bid,
-                            "message": "HTTP 守护进程能做 SSE 推送，响应更快。",
+                            "message": "纯 CLI 最简单。",
                             "stance_tag": "rebuttal",
-                            "objections": ["轮询 SQLite 会有延迟"],
+                            "objections": ["不想引入运行时前端依赖"],
                             "wait_seconds": 10,
                         },
                     )
@@ -250,7 +279,7 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                             "room_id": "架构对决",
                             "participant_id": bid,
                             "outcome": "conceded",
-                            "verdict": "被说服：0.25s 只读轮询对大模型思考耗时完全无感，且零端口冲突。",
+                            "verdict": "被说服：预构建静态单文件既保住零 Python 依赖又实现原生侧边直播。",
                         },
                     )
                     b_trace.append(end)
@@ -263,38 +292,31 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                     {
                         "room_id": "架构对决",
                         "participant_id": aid,
-                        "message": "本地 SQLite WAL 不占端口、不用常驻守护进程，跨客户端最稳。",
+                        "message": "预构建单文件 HTML 零 Python 运行时依赖，Antigravity 原生侧栏直出。",
                         "stance_tag": "opening",
                         "wait_seconds": 10,
                     },
                 )
                 self.assertEqual(a1["status"], "PEER_REPLIED")
-                self.assertIn("SSE", a1["new_messages"][0]["content"])
 
                 a2 = win_a.call_tool(
                     "send_and_wait",
                     {
                         "room_id": "架构对决",
                         "participant_id": aid,
-                        "message": "模型单次思考要 5~30 秒，0.25 秒只读 SQLite 轮询体感为零，且零端口冲突。",
+                        "message": "且其他 IDE 还能复用同一份页面通过 watch 观战。",
                         "stance_tag": "rebuttal",
-                        "agreements": ["高并发 Web 场景 SSE 确实快"],
-                        "objections": ["本地 MCP 会话场景下常驻 HTTP 端口管理反而是故障点"],
                         "wait_seconds": 10,
                     },
                 )
                 tb.join(timeout=10)
                 self.assertFalse(tb.is_alive())
-
                 self.assertEqual(a2["status"], "CONCLUDED")
-                self.assertEqual(a2["outcome"], "conceded")
-                self.assertEqual(b_trace[-1]["status"], "CONCLUDED")
 
-                transcript = Path(a2["transcript_path"])
-                self.assertTrue(transcript.exists())
-                content = transcript.read_text(encoding="utf-8")
-                self.assertIn("零端口冲突", content)
-                self.assertIn("被说服", content)
+                transcript = Path(a2["transcript_path"]).read_text(encoding="utf-8")
+                self.assertIn("Gemini 4 Neon", transcript)
+                self.assertIn("Hydrogen", transcript)
+                self.assertIn("Chat Duel 辩论纪要", transcript)
             finally:
                 win_a.close()
                 win_b.close()

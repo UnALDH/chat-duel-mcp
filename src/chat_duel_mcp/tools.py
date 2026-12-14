@@ -1,8 +1,11 @@
-"""MCP tool schemas, strict parameter parsers, annotations, and handlers backed by DuelStore."""
+"""MCP tool schemas, strict parameter parsers, annotations, MCP App metadata, and handlers backed by DuelStore."""
 
 from __future__ import annotations
 
+import os
 import threading
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 from .store import (
@@ -15,19 +18,46 @@ from .store import (
     DuelStore,
 )
 
+OVERVIEW_RESOURCE_URI = "ui://chat-duel/overview.html"
+OVERVIEW_MIME_TYPE = "text/html;profile=mcp-app"
+BLOCKING_TOOL_NAMES = frozenset({"send_and_wait", "wait_for_peer"})
+
 SERVER_INSTRUCTIONS = (
     "chat-duel-mcp connects two live AI chat sessions (e.g., two Antigravity windows, "
-    "or Antigravity vs Codex/Cursor/Windsurf/Gemini CLI) so they can debate directly using their own "
-    "full conversation context without manual copy-pasting.\n"
+    "or Antigravity vs Codex/Cursor/Windsurf/Gemini CLI — including cross-model duels) "
+    "so they can debate directly using their own full conversation context without manual copy-pasting.\n"
     "Protocol rules:\n"
-    "1. Always call join_duel first and remember the returned assigned_participant_id.\n"
-    "2. Never modify project files during a debate; treat the debate phase as read-only.\n"
-    "3. Avoid sycophancy: do not blindly agree or merge conflicting designs just to be polite. "
-    "Use concrete evidence from your session context or workspace files.\n"
-    "4. If wait_for_peer or send_and_wait returns status='PEER_THINKING', call wait_for_peer again "
-    "(up to ~8 times) while your peer is still reasoning.\n"
-    "5. Stop immediately when status='CONCLUDED' or call conclude_duel once consensus is reached or max_rounds is hit."
+    "1. Always call join_duel first (pass locale matching the user's language, and model_label ONLY if known—never guess) and remember assigned_participant_id.\n"
+    "2. After join_duel, call duel_overview(room_id=...) once to open the live side overview panel for the user.\n"
+    "3. Never modify project files during a debate; treat the debate phase as read-only.\n"
+    "4. Avoid sycophancy: do not blindly agree or merge conflicting designs just to be polite. Use concrete evidence.\n"
+    "5. On status='PEER_THINKING', follow recommended_wait_seconds (e.g. 40s when peer_state='thinking'); warn the user early if peer_state='stale'.\n"
+    "6. Stop immediately when status='CONCLUDED' or call conclude_duel once consensus is reached or max_rounds is hit."
 )
+
+
+@dataclass(frozen=True)
+class ToolExecutionResult:
+    """Allows a tool to return compact text for the LLM alongside rich structuredContent for MCP Apps."""
+
+    text: str
+    structured_content: dict[str, Any] | None = None
+
+
+def resolve_overview_html_path() -> Path:
+    env_override = os.environ.get("CHAT_DUEL_APP_HTML")
+    if env_override:
+        override_path = Path(env_override).expanduser().resolve()
+        if override_path.exists():
+            return override_path
+    return Path(__file__).resolve().parent / "assets" / "overview.html"
+
+
+def load_overview_html() -> str:
+    path = resolve_overview_html_path()
+    if not path.exists():
+        raise FileNotFoundError(f"Overview UI asset not found at {path}")
+    return path.read_text(encoding="utf-8")
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -94,7 +124,7 @@ def _parse_points(args: dict[str, Any], key: str) -> list[str] | str | None:
     raise ValueError(f"Parameter '{key}' must be a list of strings (or a string), got {type(val).__name__}.")
 
 
-ToolHandler = Callable[[dict[str, Any], threading.Event | None], dict[str, Any]]
+ToolHandler = Callable[[dict[str, Any], threading.Event | None], dict[str, Any] | ToolExecutionResult]
 
 
 def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[str, ToolHandler]]:
@@ -106,7 +136,8 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
             "description": (
                 "Join (or auto-create) a live debate room shared with another AI session window. "
                 "Always call this first and use the returned assigned_participant_id in all subsequent calls. "
-                "Supports Unicode/Chinese room names. Setting reset=true automatically archives non-empty previous transcripts before resetting."
+                "Supports Unicode/Chinese room names. Pass locale matching the user's language, and model_label ONLY if known. "
+                "Setting reset=true automatically archives non-empty previous transcripts before resetting."
             ),
             "annotations": {
                 "title": "Join Duel Room",
@@ -141,6 +172,17 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
                         "type": "string",
                         "description": "Optional client name (e.g. 'antigravity', 'cursor', 'codex', 'windsurf', 'gemini-cli').",
                     },
+                    "model_label": {
+                        "type": "string",
+                        "description": (
+                            "Optional human-readable model name (e.g. 'Gemini 4 Neon', 'Hydrogen', 'GPT-5.4'). "
+                            "Provide ONLY when explicitly known or stated by the user—never fabricate."
+                        ),
+                    },
+                    "locale": {
+                        "type": "string",
+                        "description": "Optional UI/transcript language code matching the user's language (e.g. 'zh', 'en', 'fr').",
+                    },
                     "max_rounds": {
                         "type": "integer",
                         "minimum": 1,
@@ -163,10 +205,53 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
             },
         },
         {
+            "name": "duel_overview",
+            "description": (
+                "Open or refresh the interactive Chat Duel Live Overview Panel in the side pane (Antigravity MCP App). "
+                "All parameters are optional—defaults to the most recent active room. Returns a tiny text summary to the model and full live UI data in structuredContent."
+            ),
+            "annotations": {
+                "title": "Chat Duel Overview",
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": False,
+            },
+            "_meta": {
+                "ui": {
+                    "resourceUri": OVERVIEW_RESOURCE_URI,
+                },
+                "ui/resourceUri": OVERVIEW_RESOURCE_URI,
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        {"type": "aux_pane", "title": "Chat Duel"},
+                        {"type": "global", "title": "Chat Duel"},
+                    ]
+                },
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "room_id": {
+                        "type": "string",
+                        "description": "Optional room identifier to focus. Defaults to the latest active/recent room.",
+                    },
+                    "locale": {
+                        "type": "string",
+                        "description": "Optional display language override ('zh', 'en', 'fr').",
+                    },
+                    "host_locale": {
+                        "type": "string",
+                        "description": "Optional host UI locale fallback passed by the MCP App.",
+                    },
+                },
+            },
+        },
+        {
             "name": "send_and_wait",
             "description": (
                 "Post your argument or rebuttal to the duel room and wait up to wait_seconds (default 25s) "
-                "for the peer session to reply. Returns PEER_REPLIED, PEER_THINKING, ROUND_LIMIT_REACHED, or CONCLUDED."
+                "for the peer session to reply. Returns PEER_REPLIED, PEER_THINKING (with peer_state telemetry), ROUND_LIMIT_REACHED, or CONCLUDED."
             ),
             "annotations": {
                 "title": "Send Argument And Wait",
@@ -220,7 +305,7 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
         {
             "name": "wait_for_peer",
             "description": (
-                "Wait up to wait_seconds (default 25s) for the peer session to post a message or conclude the duel. "
+                "Wait up to wait_seconds (default 25s, or 40s when peer_state='thinking') for the peer session to post a message or conclude the duel. "
                 "Use this when responding second at the start, or to continue waiting after receiving PEER_THINKING."
             ),
             "annotations": {
@@ -256,7 +341,7 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
             "name": "conclude_duel",
             "description": (
                 "Conclude the debate room with an explicit outcome and structured verdict. "
-                "Automatically exports a Markdown transcript and signals the peer session to exit cleanly."
+                "Automatically exports a localized Markdown transcript and signals the peer session to exit cleanly."
             ),
             "annotations": {
                 "title": "Conclude Duel",
@@ -354,10 +439,30 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
             topic=_optional_str(args, "topic", default="") or "",
             stance=_optional_str(args, "stance", default="") or "",
             client_label=_optional_str(args, "client_label", default="") or "",
+            model_label=_optional_str(args, "model_label", default="") or "",
+            locale=_optional_str(args, "locale", default="") or "",
             max_rounds=_parse_int(args, "max_rounds", default=None),
             reset=_parse_bool(args, "reset", default=False),
             rejoin=_parse_bool(args, "rejoin", default=False),
         )
+
+    def _duel_overview(args: dict[str, Any], _cancel: threading.Event | None) -> ToolExecutionResult:
+        snapshot = store.get_overview_snapshot(
+            room_id=_optional_str(args, "room_id", default=None),
+            locale=_optional_str(args, "locale", default=None),
+            host_locale=_optional_str(args, "host_locale", default=None),
+        )
+        room = snapshot.get("room")
+        if room is None:
+            summary = "Chat Duel Overview ready: no active rooms yet."
+        else:
+            p_names = ", ".join(p["participant_id"] for p in snapshot.get("participants", [])) or "none"
+            summary = (
+                f"Chat Duel Overview [{room['room_id']}] status={room['status']} "
+                f"round={room['current_round']}/{room['max_rounds']} "
+                f"messages={room['total_messages']} participants=[{p_names}] locale={snapshot['resolved_locale']}"
+            )
+        return ToolExecutionResult(text=summary, structured_content=snapshot)
 
     def _send_and_wait(args: dict[str, Any], cancel: threading.Event | None) -> dict[str, Any]:
         wait_secs = _parse_int(args, "wait_seconds", default=DEFAULT_WAIT_SECONDS)
@@ -406,6 +511,7 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
 
     handlers: dict[str, ToolHandler] = {
         "join_duel": _join_duel,
+        "duel_overview": _duel_overview,
         "send_and_wait": _send_and_wait,
         "wait_for_peer": _wait_for_peer,
         "conclude_duel": _conclude_duel,

@@ -1,4 +1,4 @@
-"""SQLite WAL state store, atomic turn-taking, low-lock long-poll wait, and Markdown transcript exporter."""
+"""SQLite WAL state store, atomic turn-taking, heterogeneous model telemetry, i18n transcripts, and live overview snapshots."""
 
 from __future__ import annotations
 
@@ -12,13 +12,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .i18n import (
+    AVAILABLE_LOCALES,
+    format_labeled_enum,
+    format_round_label,
+    get_ui_strings,
+    normalize_locale,
+    resolve_locale,
+)
+
 DEFAULT_DATA_DIR = Path.home() / ".chat-duel-mcp"
 DEFAULT_MAX_ROUNDS = 4
 MIN_WAIT_SECONDS = 1
 MAX_WAIT_SECONDS = 45
 DEFAULT_WAIT_SECONDS = 25
+THINKING_WAIT_SECONDS = 40
 POLL_INTERVAL_SECONDS = 0.25
 HEARTBEAT_INTERVAL_SECONDS = 5.0
+STALE_UNREAD_SECONDS = 90.0
+STALE_THINKING_SECONDS = 300.0
+OVERVIEW_MAX_PAYLOAD_BYTES = 700_000
 
 VALID_STANCE_TAGS = ("opening", "rebuttal", "proposal", "concession", "final")
 VALID_OUTCOMES = ("consensus", "conceded", "deadlock", "max_rounds")
@@ -29,9 +42,21 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     | {f"LPT{i}" for i in range(1, 10)}
 )
 
+_TRANSCRIPT_WRITE_LOCK = threading.Lock()
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_utc_iso(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        cleaned = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+        return datetime.fromisoformat(cleaned).timestamp()
+    except ValueError:
+        return None
 
 
 def resolve_default_db_path(db_path: str | Path | None = None) -> Path:
@@ -61,7 +86,6 @@ def normalize_room_id(room_id: str) -> str:
     if ".." in raw:
         raise ValueError("room_id must not contain '..'.")
 
-    # Keep Unicode word characters (\w), dots, and hyphens; collapse spaces & unsafe chars into '-'.
     cleaned = re.sub(r"[^\w.-]+", "-", raw, flags=re.UNICODE)
     cleaned = re.sub(r"-{2,}", "-", cleaned)
     cleaned = cleaned.strip(".-")
@@ -133,68 +157,107 @@ def _allocate_transcript_path(transcripts_dir: Path, room_id: str, suffix: str =
     return candidate
 
 
+def _sample_room_texts(
+    room: dict[str, Any],
+    participants: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+) -> list[str]:
+    samples: list[str] = [str(room.get("topic") or ""), str(room.get("verdict") or "")]
+    for p in participants:
+        if p.get("stance"):
+            samples.append(str(p["stance"]))
+    for m in messages[:6]:
+        if m.get("content"):
+            samples.append(str(m["content"]))
+    return samples
+
+
+def _compute_avg_turn_seconds_by_sender(messages: list[dict[str, Any]]) -> dict[str, float]:
+    deltas: dict[str, list[float]] = {}
+    for idx in range(1, len(messages)):
+        prev_msg = messages[idx - 1]
+        cur_msg = messages[idx]
+        if prev_msg["sender"] == cur_msg["sender"]:
+            continue
+        t_prev = parse_utc_iso(prev_msg.get("created_at"))
+        t_cur = parse_utc_iso(cur_msg.get("created_at"))
+        if t_prev is not None and t_cur is not None and t_cur >= t_prev:
+            deltas.setdefault(cur_msg["sender"], []).append(t_cur - t_prev)
+    return {sender: round(sum(vals) / len(vals), 1) for sender, vals in deltas.items() if vals}
+
+
 def _render_transcript_markdown(
     room: dict[str, Any],
     participants: list[dict[str, Any]],
     messages: list[dict[str, Any]],
     addenda: list[dict[str, Any]] | None = None,
+    locale: str | None = None,
 ) -> str:
+    resolved = resolve_locale(
+        explicit_locale=locale,
+        room_locale=room.get("locale"),
+        sample_texts=_sample_room_texts(room, participants, messages),
+    )
+    t = get_ui_strings(resolved)
+
     lines: list[str] = [
-        f"# Chat Duel Transcript — `{room['room_id']}`",
+        f"# {t['transcript_title']} — `{room['room_id']}`",
         "",
-        f"- **Topic:** {room.get('topic') or '(unspecified)'}",
-        f"- **Status:** `{room.get('status')}`",
-        f"- **Outcome:** `{room.get('outcome') or 'in-progress'}`",
-        f"- **Max Rounds:** {room.get('max_rounds')}",
-        f"- **Created:** {room.get('created_at')}",
-        f"- **Updated:** {room.get('updated_at')}",
+        f"- **{t['topic']}:** {room.get('topic') or t['unspecified']}",
+        f"- **{t['status']}:** {format_labeled_enum(resolved, 'status', room.get('status'))}",
+        f"- **{t['outcome']}:** {format_labeled_enum(resolved, 'outcome', room.get('outcome'))}",
+        f"- **{t['max_rounds']}:** {room.get('max_rounds')}",
+        f"- **{t['created']}:** {room.get('created_at')}",
+        f"- **{t['updated']}:** {room.get('updated_at')}",
         "",
-        "## Participants",
+        f"## {t['participants']}",
         "",
     ]
     for p in participants:
-        client = f" ({p['client_label']})" if p.get("client_label") else ""
+        tags = [x for x in (p.get("client_label"), p.get("model_label")) if x]
+        meta = f" ({' · '.join(tags)})" if tags else ""
         stance = f" — {p['stance']}" if p.get("stance") else ""
-        lines.append(f"- **`{p['participant_id']}`**{client}{stance}")
+        lines.append(f"- **`{p['participant_id']}`**{meta}{stance}")
 
     if room.get("verdict"):
         lines.extend(
             [
                 "",
-                "## Final Verdict",
+                f"## {t['final_verdict']}",
                 "",
-                f"> Concluded by `{room.get('concluded_by')}` (`{room.get('outcome')}`)",
+                f"> {t['concluded_by']} `{room.get('concluded_by')}` ({format_labeled_enum(resolved, 'outcome', room.get('outcome'))})",
                 "",
                 room["verdict"],
             ]
         )
 
     if addenda:
-        lines.extend(["", "## Peer Closing Addendum", ""])
+        lines.extend(["", f"## {t['peer_addendum']}", ""])
         for item in addenda:
+            outcome_fmt = format_labeled_enum(resolved, "outcome", item.get("outcome"))
             lines.append(
-                f"### `{item.get('participant_id', 'peer')}` (`{item.get('outcome', 'note')}`) · *{item.get('recorded_at', '')}*"
+                f"### `{item.get('participant_id', 'peer')}` ({outcome_fmt}) · *{item.get('recorded_at', '')}*"
             )
             lines.append("")
             lines.append(item.get("verdict", ""))
             lines.append("")
 
-    lines.extend(["", "## Debate Log", ""])
+    lines.extend(["", f"## {t['debate_log']}", ""])
     for msg in messages:
-        lines.append(
-            f"### #{msg['seq']} · Round {msg['round']} · `{msg['sender']}` (`{msg['stance_tag']}`)"
-        )
+        round_lbl = format_round_label(resolved, int(msg["round"]))
+        stance_lbl = format_labeled_enum(resolved, "stance", msg.get("stance_tag"))
+        lines.append(f"### #{msg['seq']} · {round_lbl} · `{msg['sender']}` ({stance_lbl})")
         lines.append(f"*{msg['created_at']}*")
         lines.append("")
         lines.append(msg["content"])
         if msg.get("agreements"):
             lines.append("")
-            lines.append("**Accepted points:**")
+            lines.append(f"**{t['accepted_points']}:**")
             for item in msg["agreements"]:
                 lines.append(f"- {item}")
         if msg.get("objections"):
             lines.append("")
-            lines.append("**Unresolved objections:**")
+            lines.append(f"**{t['unresolved_objections']}:**")
             for item in msg["objections"]:
                 lines.append(f"- {item}")
         lines.append("")
@@ -242,13 +305,15 @@ class DuelStore:
                     outcome TEXT,
                     verdict TEXT,
                     transcript_path TEXT,
-                    addenda_json TEXT NOT NULL DEFAULT '[]'
+                    addenda_json TEXT NOT NULL DEFAULT '[]',
+                    locale TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS participants (
                     room_id TEXT NOT NULL,
                     participant_id TEXT NOT NULL,
                     client_label TEXT NOT NULL DEFAULT '',
+                    model_label TEXT NOT NULL DEFAULT '',
                     stance TEXT NOT NULL DEFAULT '',
                     joined_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL,
@@ -275,10 +340,16 @@ class DuelStore:
                 CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
                 """
             )
-            # Idempotent schema migration for pre-v1.1 databases.
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)").fetchall()}
-            if "addenda_json" not in cols:
+            # Idempotent schema migrations for pre-v1.1 and v1.1 databases.
+            room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)").fetchall()}
+            if "addenda_json" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN addenda_json TEXT NOT NULL DEFAULT '[]'")
+            if "locale" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN locale TEXT NOT NULL DEFAULT ''")
+
+            part_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
+            if "model_label" not in part_cols:
+                conn.execute("ALTER TABLE participants ADD COLUMN model_label TEXT NOT NULL DEFAULT ''")
         finally:
             conn.close()
 
@@ -289,11 +360,16 @@ class DuelStore:
         topic: str = "",
         stance: str = "",
         client_label: str = "",
+        model_label: str = "",
+        locale: str = "",
         max_rounds: int | None = None,
         reset: bool = False,
         rejoin: bool = False,
     ) -> dict[str, Any]:
         norm_room = normalize_room_id(room_id)
+        norm_locale = normalize_locale(locale) or ""
+        clean_model = model_label.strip()[:64]
+        clean_client = client_label.strip()[:48]
         rounds = DEFAULT_MAX_ROUNDS if max_rounds is None else max(1, min(int(max_rounds), 20))
         now = utc_now_iso()
         archive_snapshot: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]] | None = None
@@ -317,10 +393,10 @@ class DuelStore:
             if existing is None:
                 conn.execute(
                     """
-                    INSERT INTO rooms (room_id, topic, status, max_rounds, created_at, updated_at, addenda_json)
-                    VALUES (?, ?, 'open', ?, ?, ?, '[]')
+                    INSERT INTO rooms (room_id, topic, status, max_rounds, created_at, updated_at, addenda_json, locale)
+                    VALUES (?, ?, 'open', ?, ?, ?, '[]', ?)
                     """,
-                    (norm_room, topic.strip(), rounds, now, now),
+                    (norm_room, topic.strip(), rounds, now, now, norm_locale),
                 )
                 room_row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
                 created_new = True
@@ -331,15 +407,19 @@ class DuelStore:
                         "UPDATE rooms SET topic = ?, updated_at = ? WHERE room_id = ?",
                         (topic.strip(), now, norm_room),
                     )
+                if norm_locale and not existing["locale"]:
+                    conn.execute(
+                        "UPDATE rooms SET locale = ?, updated_at = ? WHERE room_id = ?",
+                        (norm_locale, now, norm_room),
+                    )
                 room_row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
 
             existing_participants = self._fetch_participants(conn, norm_room)
             existing_ids = {p["participant_id"] for p in existing_participants}
 
-            # Choose or disambiguate participant_id so two windows never silently collide.
             requested = normalize_participant_name(participant_id or "")
             if not requested or requested.lower() == "auto":
-                prefix = normalize_participant_name(client_label) or "side"
+                prefix = normalize_participant_name(clean_client) or "side"
                 idx = 1
                 while True:
                     suffix = chr(ord("a") + idx - 1) if idx <= 26 else str(idx)
@@ -356,7 +436,6 @@ class DuelStore:
             else:
                 assigned_id = requested
 
-            # Sync last_read_seq to current MAX(seq) since existing_messages are returned in full below.
             messages = self._fetch_messages(conn, norm_room)
             max_existing_seq = messages[-1]["seq"] if messages else 0
 
@@ -366,6 +445,7 @@ class DuelStore:
                     UPDATE participants
                     SET stance = CASE WHEN ? != '' THEN ? ELSE stance END,
                         client_label = CASE WHEN ? != '' THEN ? ELSE client_label END,
+                        model_label = CASE WHEN ? != '' THEN ? ELSE model_label END,
                         last_seen_at = ?,
                         last_read_seq = MAX(last_read_seq, ?)
                     WHERE room_id = ? AND participant_id = ?
@@ -373,8 +453,10 @@ class DuelStore:
                     (
                         stance.strip(),
                         stance.strip(),
-                        client_label.strip(),
-                        client_label.strip(),
+                        clean_client,
+                        clean_client,
+                        clean_model,
+                        clean_model,
                         now,
                         max_existing_seq,
                         norm_room,
@@ -384,10 +466,10 @@ class DuelStore:
             else:
                 conn.execute(
                     """
-                    INSERT INTO participants (room_id, participant_id, client_label, stance, joined_at, last_seen_at, last_read_seq)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO participants (room_id, participant_id, client_label, model_label, stance, joined_at, last_seen_at, last_read_seq)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (norm_room, assigned_id, client_label.strip(), stance.strip(), now, now, max_existing_seq),
+                    (norm_room, assigned_id, clean_client, clean_model, stance.strip(), now, now, max_existing_seq),
                 )
 
             participants = self._fetch_participants(conn, norm_room)
@@ -407,7 +489,10 @@ class DuelStore:
         if archive_snapshot is not None:
             old_room, old_participants, old_msgs, old_addenda = archive_snapshot
             archive_path = _allocate_transcript_path(self.transcripts_dir, norm_room, suffix="archived")
-            _atomic_write_text(archive_path, _render_transcript_markdown(old_room, old_participants, old_msgs, old_addenda))
+            _atomic_write_text(
+                archive_path,
+                _render_transcript_markdown(old_room, old_participants, old_msgs, old_addenda),
+            )
             archived_previous_transcript = str(archive_path)
 
         is_concluded = room_row["status"] == "concluded"
@@ -425,8 +510,7 @@ class DuelStore:
         elif len(participants) == 1:
             next_action = (
                 f"You are the first participant ('{assigned_id}'). "
-                "If you are opening the debate, call send_and_wait now with your opening proposal (stance_tag='opening'). "
-                "If you are waiting for the other session to open first, call wait_for_peer."
+                "Optionally call duel_overview(room_id=...) once to open the live side overview panel, then call send_and_wait (opening) or wait_for_peer."
             )
         else:
             next_action = (
@@ -440,6 +524,7 @@ class DuelStore:
             "assigned_participant_id": assigned_id,
             "room_status": room_row["status"],
             "topic": room_row["topic"],
+            "locale": room_row["locale"],
             "max_rounds": room_row["max_rounds"],
             "participants": participants,
             "existing_messages": messages,
@@ -512,7 +597,6 @@ class DuelStore:
             ]
             sender_turn = sender_counts.get(norm_sender, 0) + 1
 
-            # Hard pre-insert circuit breaker: never allow a participant to exceed max_rounds turns.
             if sender_turn > max_rounds:
                 if unread_before_send:
                     latest_unread = max(m["seq"] for m in unread_before_send)
@@ -535,6 +619,8 @@ class DuelStore:
                     "rejected_over_limit": True,
                     "round": max_rounds,
                     "max_rounds": max_rounds,
+                    "your_turns_used": sender_counts.get(norm_sender, 0),
+                    "your_turns_remaining": 0,
                     "round_limit_reached": True,
                     "all_participants_finished": all_reached,
                     "new_messages": unread_before_send,
@@ -597,8 +683,8 @@ class DuelStore:
             "stance_tag": tag,
         }
 
-        # Simultaneous opening protection: return unread peer messages immediately instead of hanging.
         if unread_before_send:
+            my_remaining = max(0, max_rounds - sender_turn)
             return {
                 "status": "ROUND_LIMIT_REACHED" if all_reached else "PEER_REPLIED",
                 "room_id": norm_room,
@@ -606,12 +692,13 @@ class DuelStore:
                 "sent": sent_meta,
                 "round": round_num,
                 "max_rounds": max_rounds,
+                "your_turns_used": sender_turn,
+                "your_turns_remaining": my_remaining,
                 "round_limit_reached": all_reached,
                 "new_messages": unread_before_send,
-                "next_action": self._reply_guidance(round_num, max_rounds, all_reached),
+                "next_action": self._reply_guidance(sender_turn, max_rounds, all_reached),
             }
 
-        # Only stop waiting immediately if ALL participants in the room have completed their final round.
         if all_reached:
             return {
                 "status": "ROUND_LIMIT_REACHED",
@@ -620,6 +707,8 @@ class DuelStore:
                 "sent": sent_meta,
                 "round": round_num,
                 "max_rounds": max_rounds,
+                "your_turns_used": sender_turn,
+                "your_turns_remaining": 0,
                 "round_limit_reached": True,
                 "new_messages": [],
                 "next_action": (
@@ -653,7 +742,6 @@ class DuelStore:
         deadline = time.monotonic() + clamped_wait
         last_heartbeat = time.monotonic()
 
-        # Validate membership once and reuse a single read-only connection throughout the wait window.
         ro_conn = self._connect(readonly=True)
         try:
             self._touch_heartbeat(norm_room, norm_me)
@@ -695,22 +783,101 @@ class DuelStore:
         finally:
             ro_conn.close()
 
-        snapshot = self.get_status(norm_room, include_messages=False)
-        peers = [p for p in snapshot["participants"] if p["participant_id"] != norm_me]
+        telemetry = self._compute_waiting_telemetry(norm_room, norm_me)
         return {
             "status": "PEER_THINKING",
             "room_id": norm_room,
             "participant_id": norm_me,
             "waited_seconds": clamped_wait,
-            "round": snapshot["current_round"],
+            "round": telemetry["current_round"],
+            "max_rounds": telemetry["max_rounds"],
+            "peers": telemetry["peers"],
+            "peer_state": telemetry["peer_state"],
+            "peer_detail_state": telemetry["peer_detail_state"],
+            "seconds_waiting_for_reply": telemetry["seconds_waiting_for_reply"],
+            "peer_avg_turn_seconds": telemetry["peer_avg_turn_seconds"],
+            "recommended_wait_seconds": telemetry["recommended_wait_seconds"],
+            "new_messages": [],
+            "next_action": telemetry["next_action"],
+        }
+
+    def _compute_waiting_telemetry(self, norm_room: str, norm_me: str) -> dict[str, Any]:
+        snapshot = self.get_status(norm_room, include_messages=True)
+        messages: list[dict[str, Any]] = snapshot["messages"]
+        participants: list[dict[str, Any]] = snapshot["participants"]
+        me = next((p for p in participants if p["participant_id"] == norm_me), None)
+        peers = [p for p in participants if p["participant_id"] != norm_me]
+
+        my_msgs = [m for m in messages if m["sender"] == norm_me]
+        my_latest_seq = my_msgs[-1]["seq"] if my_msgs else 0
+        now_ts = time.time()
+
+        if my_msgs:
+            ref_ts = parse_utc_iso(my_msgs[-1].get("created_at"))
+        elif me is not None:
+            ref_ts = parse_utc_iso(me.get("joined_at"))
+        else:
+            ref_ts = None
+        seconds_waiting = round(max(0.0, now_ts - ref_ts), 1) if ref_ts is not None else 0.0
+
+        avg_by_sender = _compute_avg_turn_seconds_by_sender(messages)
+        peer_avgs = [avg_by_sender[p["participant_id"]] for p in peers if p["participant_id"] in avg_by_sender]
+        peer_avg_turn = round(sum(peer_avgs) / len(peer_avgs), 1) if peer_avgs else None
+
+        if not peers:
+            detail_state = "not_joined"
+            peer_state = "stale" if seconds_waiting >= STALE_UNREAD_SECONDS else "not_joined"
+        elif my_latest_seq == 0:
+            # Waiting for peer's opening statement after they joined.
+            detail_state = "thinking"
+            peer_state = "stale" if seconds_waiting >= STALE_THINKING_SECONDS else "thinking"
+        elif any(int(p.get("last_read_seq") or 0) >= my_latest_seq for p in peers):
+            detail_state = "thinking"
+            peer_state = "stale" if seconds_waiting >= STALE_THINKING_SECONDS else "thinking"
+        else:
+            detail_state = "unread"
+            peer_state = "stale" if seconds_waiting >= STALE_UNREAD_SECONDS else "unread"
+
+        if peer_state == "thinking":
+            recommended_wait = THINKING_WAIT_SECONDS
+            next_action = (
+                f"Your peer has already read your message and is actively reasoning (waiting {int(seconds_waiting)}s). "
+                f"Call wait_for_peer again with wait_seconds={recommended_wait} (up to ~12 retries for deep-thinking models)."
+            )
+        elif peer_state == "stale":
+            recommended_wait = DEFAULT_WAIT_SECONDS
+            reason_hint = (
+                "the peer has not joined or has not fetched your message yet (may be paused or waiting for tool approval)"
+                if detail_state in ("not_joined", "unread")
+                else "the peer has been thinking for over 5 minutes"
+            )
+            next_action = (
+                f"WARNING: Peer looks stalled (waiting {int(seconds_waiting)}s; {reason_hint}). "
+                "Notify the user to check the other session window rather than looping indefinitely."
+            )
+        elif peer_state == "unread":
+            recommended_wait = DEFAULT_WAIT_SECONDS
+            next_action = (
+                f"Peer has joined but has not fetched your latest message yet (waiting {int(seconds_waiting)}s). "
+                f"Call wait_for_peer again (wait_seconds={recommended_wait}); if still unread past 90s, warn the user."
+            )
+        else:
+            recommended_wait = DEFAULT_WAIT_SECONDS
+            next_action = (
+                f"No peer has joined room '{norm_room}' yet (waiting {int(seconds_waiting)}s). "
+                f"Call wait_for_peer again (wait_seconds={recommended_wait}); if still unjoined past 90s, notify the user."
+            )
+
+        return {
+            "current_round": snapshot["current_round"],
             "max_rounds": snapshot["max_rounds"],
             "peers": peers,
-            "new_messages": [],
-            "next_action": (
-                "No new peer message arrived within the wait window. "
-                "The peer may still be thinking, verifying workspace files, or joining the room. "
-                "Call wait_for_peer again (up to ~8 retries) unless the user asked you to stop."
-            ),
+            "peer_state": peer_state,
+            "peer_detail_state": detail_state,
+            "seconds_waiting_for_reply": seconds_waiting,
+            "peer_avg_turn_seconds": peer_avg_turn,
+            "recommended_wait_seconds": recommended_wait,
+            "next_action": next_action,
         }
 
     def _check_ro_wakeup(self, ro_conn: sqlite3.Connection, norm_room: str, norm_me: str) -> bool:
@@ -799,6 +966,7 @@ class DuelStore:
                 ]
                 sender_counts = self._fetch_sender_counts(conn, norm_room)
                 max_rounds = int(room["max_rounds"])
+                my_turns = sender_counts.get(norm_me, 0)
                 current_round = max(sender_counts.values(), default=1)
                 limit_hit = self._all_participants_reached_limit(participant_ids, sender_counts, max_rounds)
                 conn.execute("COMMIT")
@@ -808,9 +976,11 @@ class DuelStore:
                     "participant_id": norm_me,
                     "round": current_round,
                     "max_rounds": max_rounds,
+                    "your_turns_used": my_turns,
+                    "your_turns_remaining": max(0, max_rounds - my_turns),
                     "round_limit_reached": limit_hit,
                     "new_messages": unread,
-                    "next_action": self._reply_guidance(current_round, max_rounds, limit_hit),
+                    "next_action": self._reply_guidance(my_turns, max_rounds, limit_hit),
                 }
 
             conn.execute("COMMIT")
@@ -878,7 +1048,6 @@ class DuelStore:
                     (norm_me, norm_outcome, clean_verdict, transcript_path, now, norm_room),
                 )
             else:
-                # Preserve closing perspective from the second participant in case of simultaneous conclusion.
                 transcript_path = room["transcript_path"] or str(_allocate_transcript_path(self.transcripts_dir, norm_room))
                 already_has_sender = any(a.get("participant_id") == norm_me for a in addenda)
                 if norm_me != room["concluded_by"] and not already_has_sender:
@@ -901,10 +1070,6 @@ class DuelStore:
                         (transcript_path, norm_room),
                     )
 
-            room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
-            participants = self._fetch_participants(conn, norm_room)
-            messages = self._fetch_messages(conn, norm_room)
-            room_dict = dict(room)
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -912,20 +1077,25 @@ class DuelStore:
         finally:
             conn.close()
 
-        # Perform Markdown file I/O strictly outside the SQLite transaction, refreshing in-place atomically.
-        out_path = Path(room_dict["transcript_path"])
-        _atomic_write_text(out_path, _render_transcript_markdown(room_dict, participants, messages, addenda))
+        # Re-read the latest committed DB snapshot inside a process lock before writing to eliminate micro-races.
+        with _TRANSCRIPT_WRITE_LOCK:
+            latest = self.get_status(norm_room, include_messages=True)
+            out_path = Path(latest["transcript_path"])
+            _atomic_write_text(
+                out_path,
+                _render_transcript_markdown(latest, latest["participants"], latest["messages"], latest["addenda"]),
+            )
 
         return {
             "status": "CONCLUDED",
             "already_concluded": already_concluded,
             "addendum_recorded": addendum_recorded,
             "room_id": norm_room,
-            "concluded_by": room_dict["concluded_by"],
-            "outcome": room_dict["outcome"],
-            "verdict": room_dict["verdict"],
-            "addenda": addenda,
-            "total_messages": len(messages),
+            "concluded_by": latest["concluded_by"],
+            "outcome": latest["outcome"],
+            "verdict": latest["verdict"],
+            "addenda": latest["addenda"],
+            "total_messages": latest["total_messages"],
             "transcript_path": str(out_path),
             "next_action": (
                 "The duel is concluded and the Markdown transcript has been saved. "
@@ -951,6 +1121,7 @@ class DuelStore:
         data: dict[str, Any] = {
             "room_id": room["room_id"],
             "topic": room["topic"],
+            "locale": room["locale"],
             "status": room["status"],
             "current_round": current_round,
             "max_rounds": room["max_rounds"],
@@ -986,7 +1157,7 @@ class DuelStore:
             results: list[dict[str, Any]] = []
             for room in rows:
                 p_rows = conn.execute(
-                    "SELECT participant_id, client_label FROM participants WHERE room_id = ? ORDER BY joined_at ASC",
+                    "SELECT participant_id, client_label, model_label FROM participants WHERE room_id = ? ORDER BY joined_at ASC",
                     (room["room_id"],),
                 ).fetchall()
                 msg_count = conn.execute(
@@ -997,6 +1168,7 @@ class DuelStore:
                     {
                         "room_id": room["room_id"],
                         "topic": room["topic"],
+                        "locale": room["locale"],
                         "status": room["status"],
                         "max_rounds": room["max_rounds"],
                         "message_count": msg_count,
@@ -1010,21 +1182,161 @@ class DuelStore:
         finally:
             conn.close()
 
-    def export_transcript(self, room_id: str) -> Path:
-        status = self.get_status(room_id, include_messages=True)
-        existing_path = status.get("transcript_path")
-        out_path = Path(existing_path) if existing_path else _allocate_transcript_path(self.transcripts_dir, status["room_id"])
-        _atomic_write_text(
-            out_path,
-            _render_transcript_markdown(status, status["participants"], status["messages"], status.get("addenda")),
+    def get_overview_snapshot(
+        self,
+        room_id: str | None = None,
+        locale: str | None = None,
+        host_locale: str | None = None,
+        max_payload_bytes: int = OVERVIEW_MAX_PAYLOAD_BYTES,
+    ) -> dict[str, Any]:
+        """Return a self-contained, localized snapshot for Antigravity MCP App and CLI watch viewer."""
+        rooms = self.list_rooms(limit=30)
+        selected_id: str | None = None
+
+        if room_id and room_id.strip():
+            selected_id = normalize_room_id(room_id)
+        elif rooms:
+            live_rooms = [r for r in rooms if r["status"] in ("active", "open")]
+            selected_id = (live_rooms[0] if live_rooms else rooms[0])["room_id"]
+
+        if selected_id is None:
+            resolved = resolve_locale(explicit_locale=locale, host_locale=host_locale)
+            return {
+                "room": None,
+                "rooms": [],
+                "participants": [],
+                "messages": [],
+                "addenda": [],
+                "markdown": "",
+                "truncated": False,
+                "resolved_locale": resolved,
+                "available_locales": list(AVAILABLE_LOCALES),
+                "ui_strings": get_ui_strings(resolved),
+                "server_time": utc_now_iso(),
+            }
+
+        status = self.get_status(selected_id, include_messages=True)
+        messages: list[dict[str, Any]] = list(status["messages"])
+        participants: list[dict[str, Any]] = [dict(p) for p in status["participants"]]
+        addenda: list[dict[str, Any]] = list(status["addenda"])
+
+        resolved = resolve_locale(
+            explicit_locale=locale,
+            room_locale=status.get("locale"),
+            host_locale=host_locale,
+            sample_texts=_sample_room_texts(status, participants, messages),
         )
-        if not existing_path:
-            conn = self._connect()
-            try:
-                conn.execute("UPDATE rooms SET transcript_path = ? WHERE room_id = ?", (str(out_path), status["room_id"]))
-            finally:
-                conn.close()
-        return out_path
+        ui_strings = get_ui_strings(resolved)
+
+        avg_by_sender = _compute_avg_turn_seconds_by_sender(messages)
+        latest_msg = messages[-1] if messages else None
+        latest_seq = latest_msg["seq"] if latest_msg else 0
+        latest_sender = latest_msg["sender"] if latest_msg else None
+        now_ts = time.time()
+
+        turns_by_sender: dict[str, int] = {}
+        for m in messages:
+            turns_by_sender[m["sender"]] = turns_by_sender.get(m["sender"], 0) + 1
+
+        enriched_participants: list[dict[str, Any]] = []
+        for p in participants:
+            pid = p["participant_id"]
+            seen_ts = parse_utc_iso(p.get("last_seen_at"))
+            idle_sec = round(max(0.0, now_ts - seen_ts), 1) if seen_ts is not None else None
+            p_turns = turns_by_sender.get(pid, 0)
+
+            if status["status"] == "concluded":
+                live_state = "done"
+            elif latest_seq == 0:
+                live_state = "thinking"
+            elif latest_sender == pid:
+                live_state = "waiting"
+            elif int(p.get("last_read_seq") or 0) >= latest_seq:
+                msg_ts = parse_utc_iso(latest_msg.get("created_at")) if latest_msg else None
+                wait_sec = (now_ts - msg_ts) if msg_ts is not None else 0.0
+                live_state = "stale" if wait_sec >= STALE_THINKING_SECONDS else "thinking"
+            else:
+                msg_ts = parse_utc_iso(latest_msg.get("created_at")) if latest_msg else None
+                wait_sec = (now_ts - msg_ts) if msg_ts is not None else 0.0
+                live_state = "stale" if wait_sec >= STALE_UNREAD_SECONDS else "unread"
+
+            p["turns_used"] = p_turns
+            p["avg_turn_seconds"] = avg_by_sender.get(pid)
+            p["live_state"] = live_state
+            p["seconds_since_seen"] = idle_sec
+            enriched_participants.append(p)
+
+        markdown = _render_transcript_markdown(status, enriched_participants, messages, addenda, locale=resolved)
+        room_meta = {
+            "room_id": status["room_id"],
+            "topic": status["topic"],
+            "locale": status["locale"],
+            "status": status["status"],
+            "current_round": status["current_round"],
+            "max_rounds": status["max_rounds"],
+            "total_messages": status["total_messages"],
+            "concluded_by": status["concluded_by"],
+            "outcome": status["outcome"],
+            "verdict": status["verdict"],
+            "transcript_path": status["transcript_path"],
+            "created_at": status["created_at"],
+            "updated_at": status["updated_at"],
+        }
+
+        payload: dict[str, Any] = {
+            "room": room_meta,
+            "rooms": rooms,
+            "participants": enriched_participants,
+            "messages": messages,
+            "addenda": addenda,
+            "markdown": markdown,
+            "truncated": False,
+            "resolved_locale": resolved,
+            "available_locales": list(AVAILABLE_LOCALES),
+            "ui_strings": ui_strings,
+            "server_time": utc_now_iso(),
+        }
+
+        # Guard against Antigravity's 1 MiB trajectory CallToolResult ceiling.
+        encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        if encoded_size > max_payload_bytes:
+            payload["truncated"] = True
+            payload["markdown"] = payload["markdown"][-120_000:]
+            trimmed_msgs = [dict(m) for m in messages]
+            for i in range(len(trimmed_msgs)):
+                if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= max_payload_bytes:
+                    break
+                if len(trimmed_msgs[i]["content"]) > 400:
+                    trimmed_msgs[i]["content"] = trimmed_msgs[i]["content"][:400] + "\n\n... [truncated]"
+                    payload["messages"] = trimmed_msgs
+            while len(trimmed_msgs) > 4 and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
+                trimmed_msgs.pop(0)
+                payload["messages"] = trimmed_msgs
+
+        return payload
+
+    def export_transcript(self, room_id: str, locale: str | None = None) -> Path:
+        with _TRANSCRIPT_WRITE_LOCK:
+            status = self.get_status(room_id, include_messages=True)
+            existing_path = status.get("transcript_path")
+            out_path = Path(existing_path) if existing_path else _allocate_transcript_path(self.transcripts_dir, status["room_id"])
+            _atomic_write_text(
+                out_path,
+                _render_transcript_markdown(
+                    status,
+                    status["participants"],
+                    status["messages"],
+                    status.get("addenda"),
+                    locale=locale,
+                ),
+            )
+            if not existing_path:
+                conn = self._connect()
+                try:
+                    conn.execute("UPDATE rooms SET transcript_path = ? WHERE room_id = ?", (str(out_path), status["room_id"]))
+                finally:
+                    conn.close()
+            return out_path
 
     @staticmethod
     def _all_participants_reached_limit(
@@ -1038,7 +1350,7 @@ class DuelStore:
         return [
             dict(r)
             for r in conn.execute(
-                "SELECT participant_id, client_label, stance, joined_at, last_seen_at, last_read_seq "
+                "SELECT participant_id, client_label, model_label, stance, joined_at, last_seen_at, last_read_seq "
                 "FROM participants WHERE room_id = ? ORDER BY joined_at ASC",
                 (room_id,),
             ).fetchall()
@@ -1105,16 +1417,21 @@ class DuelStore:
         }
 
     @staticmethod
-    def _reply_guidance(current_round: int, max_rounds: int, round_limit_reached: bool) -> str:
+    def _reply_guidance(my_turns_used: int, max_rounds: int, round_limit_reached: bool) -> str:
         if round_limit_reached:
             return (
-                f"Final round ({current_round}/{max_rounds}) completed by all participants! "
+                f"Final round ({max_rounds}/{max_rounds}) completed by all participants! "
                 "Do not open another round. Evaluate your peer's closing argument and call conclude_duel "
                 "with outcome='consensus', 'conceded', or 'deadlock' plus a clear final verdict."
             )
-        remaining = max(0, max_rounds - current_round)
+        remaining = max(0, max_rounds - my_turns_used)
+        if remaining == 0:
+            return (
+                f"You have used all {my_turns_used}/{max_rounds} of your turns. "
+                "Evaluate your peer's reply and call conclude_duel (or wait_for_peer if your peer still has a turn left)."
+            )
         return (
-            f"Round {current_round}/{max_rounds} ({remaining} round(s) remaining). "
+            f"Your turns used: {my_turns_used}/{max_rounds} ({remaining} turn(s) remaining for you). "
             "Evaluate the peer's argument rigorously using your own conversation context and facts—do NOT blindly agree or blend incompatible designs just to be polite. "
             "If genuinely persuaded or agreed, call conclude_duel; otherwise call send_and_wait with explicit agreements and concrete objections."
         )

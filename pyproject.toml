@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chat-duel-mcp"
-version = "1.1.0"
-description = "Zero-dependency MCP server letting two live AI chat sessions (Antigravity, Cursor, Codex, Windsurf, Gemini CLI — or cross-IDE!) debate directly."
+version = "1.2.0"
+description = "Zero-dependency MCP server letting two live AI chat sessions (Antigravity, Cursor, Codex, Windsurf, Gemini CLI — or cross-IDE / cross-model!) debate directly with a live overview panel."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
   { name = "UnALDH" }
 ]
-keywords = ["mcp", "ai", "agent", "debate", "antigravity", "cursor", "codex", "windsurf", "gemini-cli", "multi-agent"]
+keywords = ["mcp", "mcp-app", "ai", "agent", "debate", "antigravity", "cursor", "codex", "windsurf", "gemini-cli", "multi-agent"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -42,4 +42,4 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-chat_duel_mcp = ["SKILL.md"]
+chat_duel_mcp = ["SKILL.md", "assets/overview.html"]

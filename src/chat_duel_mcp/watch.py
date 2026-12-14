@@ -1,0 +1,159 @@
+"""Zero-dependency, loopback-only local HTTP live overview viewer (`python server.py watch`)."""
+
+from __future__ import annotations
+
+import json
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urlparse
+
+from .i18n import AVAILABLE_LOCALES, get_ui_strings, resolve_locale
+from .store import DuelStore, resolve_default_db_path, utc_now_iso
+from .tools import load_overview_html
+
+_WATCH_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src data: blob:; "
+    "font-src data:;"
+)
+
+
+def _is_allowed_host(host_header: str | None, bound_port: int) -> bool:
+    if not host_header:
+        return False
+    host = host_header.strip().lower()
+    allowed = {
+        "127.0.0.1",
+        f"127.0.0.1:{bound_port}",
+        "localhost",
+        f"localhost:{bound_port}",
+        "[::1]",
+        f"[::1]:{bound_port}",
+    }
+    return host in allowed
+
+
+def _empty_snapshot(locale: str | None = None, host_locale: str | None = None) -> dict[str, Any]:
+    resolved = resolve_locale(explicit_locale=locale, host_locale=host_locale)
+    return {
+        "room": None,
+        "rooms": [],
+        "participants": [],
+        "messages": [],
+        "addenda": [],
+        "markdown": "",
+        "truncated": False,
+        "resolved_locale": resolved,
+        "available_locales": list(AVAILABLE_LOCALES),
+        "ui_strings": get_ui_strings(resolved),
+        "server_time": utc_now_iso(),
+    }
+
+
+def create_watch_server(
+    db_path: Path | None = None,
+    port: int = 0,
+) -> tuple[ThreadingHTTPServer, int]:
+    """Create a loopback-only ThreadingHTTPServer bound to 127.0.0.1:<port>."""
+    target_db = resolve_default_db_path(db_path)
+
+    class WatchHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_bytes(self, code: int, content_type: str, body: bytes, extra_headers: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            bound_port = int(self.server.server_address[1])
+            if not _is_allowed_host(self.headers.get("Host"), bound_port):
+                self._send_bytes(403, "text/plain; charset=utf-8", b"Forbidden: invalid Host header.")
+                return
+
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                html = load_overview_html().encode("utf-8")
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    html,
+                    extra_headers={"Content-Security-Policy": _WATCH_CSP},
+                )
+                return
+
+            if parsed.path == "/api/overview":
+                qs = parse_qs(parsed.query)
+                room_id = (qs.get("room_id") or [None])[0]
+                locale = (qs.get("locale") or [None])[0]
+                host_locale = (qs.get("host_locale") or [None])[0]
+                try:
+                    if not target_db.exists():
+                        payload = _empty_snapshot(locale=locale, host_locale=host_locale)
+                    else:
+                        store = DuelStore(db_path=target_db)
+                        payload = store.get_overview_snapshot(
+                            room_id=room_id,
+                            locale=locale,
+                            host_locale=host_locale,
+                        )
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(200, "application/json; charset=utf-8", body)
+                except ValueError as exc:
+                    body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(404, "application/json; charset=utf-8", body)
+                except Exception as exc:
+                    body = json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+                    self._send_bytes(500, "application/json; charset=utf-8", body)
+                return
+
+            self._send_bytes(404, "text/plain; charset=utf-8", b"Not Found")
+
+    server = ThreadingHTTPServer(("127.0.0.1", int(port)), WatchHandler)
+    actual_port = int(server.server_address[1])
+    return server, actual_port
+
+
+def build_watch_url(port: int, room_id: str | None = None, locale: str | None = None) -> str:
+    params: dict[str, str] = {}
+    if room_id:
+        params["room"] = room_id
+    if locale:
+        params["lang"] = locale
+    query = f"?{urlencode(params)}" if params else ""
+    return f"http://127.0.0.1:{port}/{query}"
+
+
+def run_watch_server(
+    db_path: Path | None = None,
+    room_id: str | None = None,
+    port: int = 0,
+    locale: str | None = None,
+    open_browser: bool = False,
+) -> int:
+    server, actual_port = create_watch_server(db_path=db_path, port=port)
+    url = build_watch_url(actual_port, room_id=room_id, locale=locale)
+    print(f"Chat Duel Live Overview running at: {url}", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped Chat Duel Live Overview.")
+    finally:
+        server.server_close()
+    return 0

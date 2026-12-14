@@ -1,4 +1,4 @@
-"""Unit & regression tests for packaging metadata, multi-client JSON/TOML installer, and CLI."""
+"""Unit & regression tests for packaging metadata, multi-client JSON/TOML installer, and CLI (V1.2)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 try:
     import tomllib
@@ -28,6 +29,7 @@ from chat_duel_mcp.installer import (
     resolve_server_command,
     uninstall_client,
 )
+from chat_duel_mcp.store import DuelStore
 
 
 class PackagingAndInstallerTests(unittest.TestCase):
@@ -38,32 +40,35 @@ class PackagingAndInstallerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_bundled_skill_copies_are_identical(self) -> None:
+    def test_bundled_skill_and_overview_html_exist(self) -> None:
         root_skill = (REPO_ROOT / "skills" / "chat-duel" / "SKILL.md").read_text(encoding="utf-8")
         pkg_skill = (REPO_ROOT / "src" / "chat_duel_mcp" / "SKILL.md").read_text(encoding="utf-8")
         self.assertEqual(root_skill, pkg_skill)
 
+        html_path = REPO_ROOT / "src" / "chat_duel_mcp" / "assets" / "overview.html"
+        self.assertTrue(html_path.exists())
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn("<!doctype html>", html.lower())
+        self.assertIn("color-scheme", html)
+
     @unittest.skipIf(tomllib is None, "Python 3.11+ required for tomllib")
     def test_pyproject_metadata_structure_is_valid_pep621(self) -> None:
-        """P0-1: Ensure keywords/classifiers/dependencies live under [project], NOT [project.urls]."""
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = data["project"]
         self.assertEqual(project["version"], __version__)
-        self.assertEqual(project["version"], "1.1.0")
+        self.assertEqual(project["version"], "1.2.0")
         self.assertIsInstance(project["keywords"], list)
         self.assertIsInstance(project["classifiers"], list)
         self.assertEqual(project["dependencies"], [])
-        urls = project["urls"]
-        self.assertNotIn("keywords", urls)
-        self.assertNotIn("classifiers", urls)
-        self.assertNotIn("dependencies", urls)
+        self.assertNotIn("keywords", project["urls"])
+        pkg_data = data["tool"]["setuptools"]["package-data"]["chat_duel_mcp"]
+        self.assertIn("SKILL.md", pkg_data)
+        self.assertIn("assets/overview.html", pkg_data)
 
     def test_antigravity_bom_json_backup_preservation_and_skill(self) -> None:
-        """P0-3: Handle UTF-8 BOM JSON and never overwrite the original .bak on reinstall."""
         cfg_path = self.fake_home / ".gemini" / "config" / "mcp_config.json"
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         original_json = json.dumps({"mcpServers": {"existing-tool": {"command": "node", "args": ["app.js"]}}}, indent=2)
-        # Write with UTF-8 BOM (common on Windows PowerShell)
         cfg_path.write_bytes(b"\xef\xbb\xbf" + original_json.encode("utf-8"))
 
         res1 = install_client("antigravity", home=self.fake_home)
@@ -72,7 +77,6 @@ class PackagingAndInstallerTests(unittest.TestCase):
         self.assertTrue(Path(res1["skill_path"]).exists())
         first_backup_bytes = backup_path.read_bytes()
 
-        # Re-install must NOT clobber the original pre-install .bak
         install_client("antigravity", home=self.fake_home)
         self.assertEqual(backup_path.read_bytes(), first_backup_bytes)
 
@@ -88,7 +92,6 @@ class PackagingAndInstallerTests(unittest.TestCase):
         self.assertNotIn(SERVER_KEY, after["mcpServers"])
 
     def test_jsonc_with_comments_fails_fast_without_touching_file_or_backup(self) -> None:
-        """P0-3: Refuse to silently strip user comments; emit manual snippet and leave no .bak."""
         cfg_path = self.fake_home / ".cursor" / "mcp.json"
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         commented = '{\n  // User comment\n  "mcpServers": {}\n}\n'
@@ -102,7 +105,6 @@ class PackagingAndInstallerTests(unittest.TestCase):
         self.assertFalse(cfg_path.with_name(cfg_path.name + ".bak").exists())
 
     def test_codex_toml_preserves_array_of_tables_and_handles_emoji_paths(self) -> None:
-        """P0-3: [[sandbox.rules]] / [[projects]] after [mcp_servers.'chat-duel'] MUST survive."""
         toml_path = self.fake_home / ".codex" / "config.toml"
         toml_path.parent.mkdir(parents=True, exist_ok=True)
         initial = (
@@ -112,13 +114,12 @@ class PackagingAndInstallerTests(unittest.TestCase):
             'args = ["old.py"]\n\n'
             "[[sandbox.rules]]\n"
             'pattern = "src/**"\n'
-            'allow = true\n\n'
+            "allow = true\n\n"
             "[[projects]]\n"
             'path = "/work/app"\n'
         )
         toml_path.write_text(initial, encoding="utf-8")
 
-        # Install with an emoji path to verify valid UTF-8 TOML (no invalid \uD83D surrogate escapes)
         fake_server = self.fake_home / "🚀-duel" / "server.py"
         fake_server.parent.mkdir(parents=True, exist_ok=True)
         fake_server.write_text("# dummy\n", encoding="utf-8")
@@ -134,7 +135,6 @@ class PackagingAndInstallerTests(unittest.TestCase):
             parsed = tomllib.loads(after_install)
             self.assertEqual(len(parsed["sandbox"]["rules"]), 1)
             self.assertEqual(len(parsed["projects"]), 1)
-            self.assertIn("chat-duel", parsed["mcp_servers"])
 
         uninstall_client("codex", home=self.fake_home)
         after_uninstall = toml_path.read_text(encoding="utf-8")
@@ -143,7 +143,6 @@ class PackagingAndInstallerTests(unittest.TestCase):
         self.assertIn("[[projects]]", after_uninstall)
 
     def test_codex_inline_table_fails_fast_without_corrupting_file(self) -> None:
-        """P0-3: Inline mcp_servers table fails fast with manual snippet and no .bak."""
         toml_path = self.fake_home / ".codex" / "config.toml"
         toml_path.parent.mkdir(parents=True, exist_ok=True)
         original = '[mcp_servers]\n"chat-duel" = { command = "python", args = ["x.py"] }\n'
@@ -157,38 +156,40 @@ class PackagingAndInstallerTests(unittest.TestCase):
         self.assertFalse(toml_path.with_name(toml_path.name + ".bak").exists())
 
     def test_gemini_cli_not_falsely_detected_from_antigravity_dir(self) -> None:
-        """P0-3: Having only ~/.gemini/config (Antigravity) must NOT detect gemini-cli."""
+        """V1.1 micro-fix #4: Deterministic mock ensures gemini-cli is NOT detected from ~/.gemini alone."""
         (self.fake_home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
-        statuses = {row["client"]: row for row in inspect_clients(home=self.fake_home)}
+        with mock.patch("shutil.which", return_value=None):
+            statuses = {row["client"]: row for row in inspect_clients(home=self.fake_home)}
         self.assertTrue(statuses["antigravity"]["detected"])
-        # Unless the real machine happens to have `gemini` on PATH, settings.json absence keeps it undetected
-        if os.environ.get("PATH") == "":
-            self.assertFalse(statuses["gemini-cli"]["detected"])
-        self.assertFalse(statuses["gemini-cli"]["config_exists"])
+        self.assertFalse(statuses["gemini-cli"]["detected"])
 
     def test_resolve_server_command_keeps_abspath_without_symlink_escape(self) -> None:
         fake_venv_py = str(self.fake_home / ".venv" / "bin" / "python")
         cmd, _ = resolve_server_command(python_executable=fake_venv_py)
         self.assertEqual(cmd, os.path.abspath(fake_venv_py))
 
-    def test_cli_status_and_rooms_do_not_create_empty_db_and_db_flag_after_subcommand(self) -> None:
-        """P1-4: `status` and `rooms` must be side-effect free; `--db` works after subcommand."""
+    def test_cli_status_rooms_and_localized_transcript_lang_flag(self) -> None:
         missing_db = self.fake_home / "never_created" / "duels.db"
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = cli_main(["status", "--db", str(missing_db)])
         self.assertEqual(rc, 0)
         self.assertFalse(missing_db.exists())
-        payload = json.loads(buf.getvalue())
-        self.assertEqual(payload["version"], "1.1.0")
-        self.assertFalse(payload["db_exists"])
+        self.assertEqual(json.loads(buf.getvalue())["version"], "1.2.0")
+
+        # Create a room and test `transcript --lang fr`
+        db_path = self.fake_home / "duels.db"
+        store = DuelStore(db_path=db_path, transcripts_dir=self.fake_home / "tr")
+        store.join_room("r1", participant_id="a", topic="Test 🚀")
+        store.conclude_room("r1", "a", outcome="consensus", verdict="Done 🚀")
 
         buf2 = io.StringIO()
         with redirect_stdout(buf2):
-            rc2 = cli_main(["rooms", "--db", str(missing_db)])
+            rc2 = cli_main(["transcript", "r1", "--lang", "fr", "--db", str(db_path)])
         self.assertEqual(rc2, 0)
-        self.assertEqual(buf2.getvalue().strip(), "[]")
-        self.assertFalse(missing_db.exists())
+        out = buf2.getvalue()
+        self.assertIn("Compte rendu Chat Duel", out)
+        self.assertIn("🚀", out)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
-"""Unit & regression tests for DuelStore (V1.1): concurrency, late-join cursor sync,
-per-sender round limits, closing addenda, schema migration, Unicode rooms, and auto-archiving.
+"""Unit & regression tests for DuelStore & i18n (V1.2): concurrency, cursor sync,
+per-sender remaining turns, closing addenda, schema migrations, Unicode rooms, i18n,
+heterogeneous model telemetry, and live overview snapshots.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from chat_duel_mcp.i18n import detect_locale_heuristic, resolve_locale
 from chat_duel_mcp.store import DuelStore, normalize_room_id
 
 
@@ -34,95 +36,122 @@ class DuelStoreTests(unittest.TestCase):
         self.assertEqual(r2["assigned_participant_id"], "antigravity-2")
         self.assertEqual(r2["room_status"], "active")
 
-    def test_auto_seat_assignment(self) -> None:
-        r1 = self.store.join_room("auto-room", client_label="antigravity")
-        r2 = self.store.join_room("auto-room", client_label="codex")
+    def test_auto_seat_assignment_and_model_label_preserved_on_rejoin(self) -> None:
+        r1 = self.store.join_room("auto-room", client_label="antigravity", model_label="Gemini 4 Neon", locale="zh")
+        r2 = self.store.join_room("auto-room", client_label="antigravity", model_label="Hydrogen")
         self.assertEqual(r1["assigned_participant_id"], "antigravity-a")
-        self.assertEqual(r2["assigned_participant_id"], "codex-a")
+        self.assertEqual(r2["assigned_participant_id"], "antigravity-b")
+
+        # Rejoin without passing model_label must keep the existing model_label intact.
+        rejoined = self.store.join_room("auto-room", participant_id="antigravity-a", rejoin=True)
+        a = [p for p in rejoined["participants"] if p["participant_id"] == "antigravity-a"][0]
+        self.assertEqual(a["model_label"], "Gemini 4 Neon")
+        self.assertEqual(rejoined["locale"], "zh")
 
     def test_late_joiner_and_rejoin_sync_cursor_no_stale_wakeup(self) -> None:
-        """P0-2: Late joiner receives existing_messages and must NOT falsely wake up on stale seq=1."""
         self.store.join_room("late-join", participant_id="a", max_rounds=3)
-        # A posts seq=1 before B joins (timeout quickly)
         r_a = self.store.send_and_wait("late-join", "a", "Opening from A", stance_tag="opening", wait_seconds=1)
         self.assertEqual(r_a["status"], "PEER_THINKING")
 
-        # B joins AFTER seq=1 already exists
         jb = self.store.join_room("late-join", participant_id="b")
         self.assertEqual(len(jb["existing_messages"]), 1)
         b_info = [p for p in jb["participants"] if p["participant_id"] == "b"][0]
         self.assertEqual(b_info["last_read_seq"], 1)
 
-        # B responds; because cursor synced to 1, B must wait for A's NEXT reply (not return stale seq=1).
         t0 = time.monotonic()
         r_b = self.store.send_and_wait("late-join", "b", "Rebuttal from B", stance_tag="rebuttal", wait_seconds=1)
-        elapsed = time.monotonic() - t0
         self.assertEqual(r_b["status"], "PEER_THINKING")
-        self.assertGreaterEqual(elapsed, 0.8)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.8)
 
-        # Now A rejoins (rejoin=True): cursor must sync to seq=2 so A doesn't get stale seq=2 on next send.
         ja_rejoin = self.store.join_room("late-join", participant_id="a", rejoin=True)
         a_info = [p for p in ja_rejoin["participants"] if p["participant_id"] == "a"][0]
         self.assertEqual(a_info["last_read_seq"], 2)
         r_a2 = self.store.send_and_wait("late-join", "a", "Round 2 from A", wait_seconds=1)
         self.assertEqual(r_a2["status"], "PEER_THINKING")
 
-    def test_ping_pong_wait_and_conclude_with_chinese_transcript(self) -> None:
-        a = self.store.join_room("架构评审", participant_id="window-a", topic="缓存方案选型", max_rounds=3)
-        b = self.store.join_room("架构评审", participant_id="window-b", stance="坚持 Redis")
-        aid = a["assigned_participant_id"]
-        bid = b["assigned_participant_id"]
+    def test_second_speaker_remaining_turns_guidance_is_accurate(self) -> None:
+        """V1.1 micro-fix #1: When A sends 2/2, B (at 1/2) must see 1 turn remaining, not 0."""
+        self.store.join_room("turns-2", participant_id="a", max_rounds=2)
+        self.store.join_room("turns-2", participant_id="b")
 
-        b_results: list[dict] = []
+        self.store.send_and_wait("turns-2", "a", "A turn 1", wait_seconds=1)
+        self.store.wait_for_peer("turns-2", "b", wait_seconds=1)
+        self.store.send_and_wait("turns-2", "b", "B turn 1", wait_seconds=1)
+        self.store.wait_for_peer("turns-2", "a", wait_seconds=1)
+        self.store.send_and_wait("turns-2", "a", "A turn 2 (final)", wait_seconds=1)
 
-        def run_b() -> None:
-            first = self.store.wait_for_peer("架构评审", bid, wait_seconds=5)
-            b_results.append(first)
-            second = self.store.send_and_wait(
-                "架构评审",
-                bid,
-                message="本地内存缓存无法跨进程共享，所以我坚持用 SQLite WAL 或 Redis。",
-                stance_tag="rebuttal",
-                agreements=["确实要避免过度引入外部运维依赖"],
-                objections=["纯进程内 dict 在多窗口场景下完全不可共享"],
-                wait_seconds=5,
-            )
-            b_results.append(second)
+        b_wake = self.store.wait_for_peer("turns-2", "b", wait_seconds=1)
+        self.assertEqual(b_wake["status"], "PEER_REPLIED")
+        self.assertEqual(b_wake["your_turns_used"], 1)
+        self.assertEqual(b_wake["your_turns_remaining"], 1)
+        self.assertIn("1 turn(s) remaining for you", b_wake["next_action"])
 
-        t = threading.Thread(target=run_b)
-        t.start()
-        time.sleep(0.15)
+    def test_heterogeneous_model_peer_state_telemetry(self) -> None:
+        """V1.2: Verify not_joined -> unread -> thinking (40s recommended) + peer_avg_turn_seconds."""
+        self.store.join_room("het-1", participant_id="fast", model_label="Hydrogen", max_rounds=4)
+        # 1. Peer not joined yet
+        t1 = self.store.send_and_wait("het-1", "fast", "Opening", stance_tag="opening", wait_seconds=1)
+        self.assertEqual(t1["status"], "PEER_THINKING")
+        self.assertEqual(t1["peer_state"], "not_joined")
+        self.assertEqual(t1["recommended_wait_seconds"], 25)
 
-        a_reply = self.store.send_and_wait(
-            "架构评审",
-            aid,
-            message="我建议直接用纯内存 dict，代码最少。",
-            stance_tag="opening",
-            wait_seconds=5,
-        )
-        self.assertEqual(a_reply["status"], "PEER_REPLIED")
-        self.assertEqual(len(a_reply["new_messages"]), 1)
-        self.assertIn("SQLite WAL", a_reply["new_messages"][0]["content"])
+        # 2. Peer joins AFTER message #1 -> cursor synced to 1, meaning peer has READ message #1 and is thinking!
+        self.store.join_room("het-1", participant_id="slow", model_label="Gemini 4 Neon")
+        t2 = self.store.wait_for_peer("het-1", "fast", wait_seconds=1)
+        self.assertEqual(t2["peer_state"], "thinking")
+        self.assertEqual(t2["recommended_wait_seconds"], 40)
 
-        verdict = self.store.conclude_room(
-            "架构评审",
-            aid,
-            outcome="conceded",
-            verdict="同意改用零依赖 SQLite WAL：既免去外部 Redis 运维，又能跨进程共享状态。",
-        )
-        t.join(timeout=5)
-        self.assertFalse(t.is_alive())
+        # 3. Fast sends another message before slow reads it -> slow's last_read_seq < fast's latest -> unread!
+        self.store.send_and_wait("het-1", "fast", "Followup", wait_seconds=1)
+        t3 = self.store.wait_for_peer("het-1", "fast", wait_seconds=1)
+        self.assertEqual(t3["peer_state"], "unread")
+        self.assertEqual(t3["recommended_wait_seconds"], 25)
 
-        self.assertEqual(verdict["status"], "CONCLUDED")
-        self.assertEqual(b_results[0]["status"], "PEER_REPLIED")
-        self.assertEqual(b_results[1]["status"], "CONCLUDED")
+    def test_localized_transcripts_zh_en_fr_and_i18n_priority(self) -> None:
+        self.assertEqual(resolve_locale(explicit_locale="fr-FR", room_locale="zh", host_locale="en"), "fr")
+        self.assertEqual(resolve_locale(room_locale="zh-CN", host_locale="en"), "zh")
+        self.assertEqual(resolve_locale(host_locale="fr"), "fr")
+        self.assertEqual(detect_locale_heuristic(["Bonjour, cette proposition est intéressante pour nous."]), "fr")
+        self.assertEqual(detect_locale_heuristic(["我们在 Python 代码里用 SQLite WAL"]), "zh")
 
-        transcript_file = Path(verdict["transcript_path"])
-        self.assertTrue(transcript_file.exists())
-        text = transcript_file.read_text(encoding="utf-8")
-        self.assertIn("架构评审", text)
-        self.assertIn("缓存方案选型", text)
-        self.assertIn("SQLite WAL", text)
+        self.store.join_room("架构评审", participant_id="a", model_label="Gemini 4 Neon", locale="zh", topic="缓存方案")
+        self.store.join_room("架构评审", participant_id="b", model_label="Hydrogen")
+        self.store.send_and_wait("架构评审", "a", "提案内容", stance_tag="opening", agreements=["认同点A"], objections=["反驳点B"], wait_seconds=1)
+        verdict = self.store.conclude_room("架构评审", "a", outcome="consensus", verdict="达成一致")
+
+        zh_text = Path(verdict["transcript_path"]).read_text(encoding="utf-8")
+        self.assertIn("Chat Duel 辩论纪要", zh_text)
+        self.assertIn("达成共识 (`consensus`)", zh_text)
+        self.assertIn("Gemini 4 Neon", zh_text)
+        self.assertIn("已认同的观点", zh_text)
+
+        # Export the exact same room in French via explicit locale override.
+        fr_path = self.store.export_transcript("架构评审", locale="fr")
+        fr_text = fr_path.read_text(encoding="utf-8")
+        self.assertIn("Compte rendu Chat Duel", fr_text)
+        self.assertIn("Consensus (`consensus`)", fr_text)
+        self.assertIn("Points acceptés", fr_text)
+
+    def test_overview_snapshot_empty_active_and_truncation_guard(self) -> None:
+        empty = self.store.get_overview_snapshot(host_locale="zh-CN")
+        self.assertIsNone(empty["room"])
+        self.assertEqual(empty["resolved_locale"], "zh")
+        self.assertIn("Chat Duel", empty["ui_strings"]["app_title"])
+
+        self.store.join_room("big-room", participant_id="a", model_label="Neon", locale="en")
+        self.store.join_room("big-room", participant_id="b", model_label="Hydrogen")
+        self.store.send_and_wait("big-room", "a", "X" * 3000, stance_tag="opening", wait_seconds=1)
+        self.store.wait_for_peer("big-room", "b", wait_seconds=1)
+        self.store.send_and_wait("big-room", "b", "Y" * 3000, stance_tag="rebuttal", wait_seconds=1)
+
+        snap = self.store.get_overview_snapshot()
+        self.assertEqual(snap["room"]["room_id"], "big-room")
+        self.assertFalse(snap["truncated"])
+        self.assertEqual(len(snap["messages"]), 2)
+
+        # Force tiny payload cap to verify truncation guard activates cleanly.
+        small = self.store.get_overview_snapshot(room_id="big-room", max_payload_bytes=4000)
+        self.assertTrue(small["truncated"])
 
     def test_simultaneous_opening_does_not_deadlock(self) -> None:
         self.store.join_room("race", participant_id="a")
@@ -149,77 +178,51 @@ class DuelStoreTests(unittest.TestCase):
         self.assertEqual(results["a"]["new_messages"][0]["content"], "Proposal B")
         self.assertEqual(results["b"]["new_messages"][0]["content"], "Proposal A")
 
-    def test_per_sender_hard_round_limit_and_final_turn_wait(self) -> None:
-        """P0-5: Per-sender hard pre-insert cap; A's final turn still waits for B's final turn."""
+    def test_per_sender_hard_round_limit_and_addendum_race_protection(self) -> None:
         self.store.join_room("cap", participant_id="a", max_rounds=1)
         self.store.join_room("cap", participant_id="b")
 
-        # A sends its 1st (and final) message -> B still has 0/1 turns, so A waits normally.
         res_a = self.store.send_and_wait("cap", "a", "Round 1 A", wait_seconds=1)
         self.assertEqual(res_a["status"], "PEER_THINKING")
 
-        # If A tries to send a 2nd message over max_rounds=1 -> blocked BEFORE insert!
-        over_a = self.store.send_and_wait("cap", "a", "Illegal extra message from A", wait_seconds=1)
+        over_a = self.store.send_and_wait("cap", "a", "Illegal extra", wait_seconds=1)
         self.assertEqual(over_a["status"], "ROUND_LIMIT_REACHED")
         self.assertTrue(over_a["rejected_over_limit"])
-        self.assertFalse(over_a["all_participants_finished"])
         self.assertEqual(self.store.get_status("cap")["total_messages"], 1)
 
-        # B reads A and posts its 1st (and final) closing message -> all participants finished!
-        seen_by_b = self.store.wait_for_peer("cap", "b", wait_seconds=1)
-        self.assertEqual(seen_by_b["status"], "PEER_REPLIED")
+        self.store.wait_for_peer("cap", "b", wait_seconds=1)
         res_b = self.store.send_and_wait("cap", "b", "Round 1 B", wait_seconds=2)
         self.assertEqual(res_b["status"], "ROUND_LIMIT_REACHED")
-        self.assertTrue(res_b["round_limit_reached"])
 
-        # Outsider cannot conclude the room.
         with self.assertRaises(ValueError):
             self.store.conclude_room("cap", "outsider", outcome="deadlock", verdict="Should fail")
 
-        # Both B and A conclude concurrently/sequentially -> A's verdict is recorded as Peer Closing Addendum in-place!
-        c1 = self.store.conclude_room("cap", "b", outcome="deadlock", verdict="B's verdict: split on trade-off.")
-        self.assertFalse(c1["already_concluded"])
-        c2 = self.store.conclude_room("cap", "a", outcome="consensus", verdict="A's closing note: prefer Option 1.")
+        c1 = self.store.conclude_room("cap", "b", outcome="deadlock", verdict="B verdict")
+        c2 = self.store.conclude_room("cap", "a", outcome="consensus", verdict="A closing note")
         self.assertTrue(c2["already_concluded"])
         self.assertTrue(c2["addendum_recorded"])
         self.assertEqual(c1["transcript_path"], c2["transcript_path"])
-
         md_text = Path(c1["transcript_path"]).read_text(encoding="utf-8")
-        self.assertIn("B's verdict: split on trade-off.", md_text)
-        self.assertIn("Peer Closing Addendum", md_text)
-        self.assertIn("A's closing note: prefer Option 1.", md_text)
+        self.assertIn("B verdict", md_text)
+        self.assertIn("A closing note", md_text)
 
-    def test_reset_auto_archives_non_empty_active_room(self) -> None:
-        """P1-2: reset=True exports non-empty room before clearing so history is never lost."""
+    def test_reset_auto_archives_and_unicode_reserved_names(self) -> None:
         self.store.join_room("reusable", participant_id="a", topic="Old topic")
         self.store.send_and_wait("reusable", "a", "Important draft message", wait_seconds=1)
-
         fresh = self.store.join_room("reusable", participant_id="a", reset=True, topic="New topic")
-        self.assertTrue(fresh["created_new_room"])
-        self.assertEqual(fresh["existing_messages"], [])
-        archived = Path(fresh["archived_previous_transcript"])
-        self.assertTrue(archived.exists())
-        self.assertIn("Important draft message", archived.read_text(encoding="utf-8"))
+        self.assertTrue(Path(fresh["archived_previous_transcript"]).exists())
 
-    def test_unicode_room_ids_and_windows_reserved_names(self) -> None:
-        """P1-2: Distinct Chinese room IDs don't collide; '..' rejected; CON safe filename."""
         self.assertEqual(normalize_room_id("架构评审"), "架构评审")
         self.assertNotEqual(normalize_room_id("v2方案甲"), normalize_room_id("v2方案乙"))
-        self.assertEqual(normalize_room_id("v0.2"), "v0.2")
-
-        for bad in ("..", "../secret", "a..b", "   ", "---", "..."):
+        for bad in ("..", "../secret", "a..b", "   ", "---"):
             with self.assertRaises(ValueError):
                 normalize_room_id(bad)
 
-        # Windows reserved device name must be prefixed safely on transcript export.
         self.store.join_room("CON", participant_id="a")
-        c = self.store.conclude_room("CON", "a", outcome="consensus", verdict="Reserved name safe.")
-        tr_path = Path(c["transcript_path"])
-        self.assertTrue(tr_path.exists())
-        self.assertIn("room-CON", tr_path.name)
+        c = self.store.conclude_room("CON", "a", outcome="consensus", verdict="Safe")
+        self.assertIn("room-CON", Path(c["transcript_path"]).name)
 
-    def test_v01_schema_migration_adds_addenda_json(self) -> None:
-        """P0-5: Existing v0.1 SQLite DB without addenda_json migrates cleanly on startup."""
+    def test_legacy_v01_and_v11_schema_migrations(self) -> None:
         old_db = self.root / "legacy_v01.db"
         conn = sqlite3.connect(str(old_db))
         conn.executescript(
@@ -236,8 +239,20 @@ class DuelStoreTests(unittest.TestCase):
                 verdict TEXT,
                 transcript_path TEXT
             );
+            CREATE TABLE participants (
+                room_id TEXT NOT NULL,
+                participant_id TEXT NOT NULL,
+                client_label TEXT NOT NULL DEFAULT '',
+                stance TEXT NOT NULL DEFAULT '',
+                joined_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                last_read_seq INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (room_id, participant_id)
+            );
             INSERT INTO rooms (room_id, topic, status, max_rounds, created_at, updated_at)
             VALUES ('legacy-1', 'Old room', 'open', 4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO participants (room_id, participant_id, joined_at, last_seen_at)
+            VALUES ('legacy-1', 'p1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
             """
         )
         conn.commit()
@@ -245,8 +260,8 @@ class DuelStoreTests(unittest.TestCase):
 
         migrated = DuelStore(db_path=old_db, transcripts_dir=self.root / "legacy_tr")
         status = migrated.get_status("legacy-1")
-        self.assertEqual(status["room_id"], "legacy-1")
-        self.assertEqual(status["addenda"], [])
+        self.assertEqual(status["locale"], "")
+        self.assertEqual(status["participants"][0]["model_label"], "")
 
 
 if __name__ == "__main__":

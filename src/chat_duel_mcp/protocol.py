@@ -1,4 +1,4 @@
-"""Zero-dependency, concurrent MCP stdio JSON-RPC 2.0 server."""
+"""Zero-dependency, dual-pool concurrent MCP stdio JSON-RPC 2.0 server with MCP App UI resources."""
 
 from __future__ import annotations
 
@@ -10,7 +10,15 @@ from typing import Any, TextIO
 
 from . import __version__
 from .store import DuelStore
-from .tools import SERVER_INSTRUCTIONS, build_tool_registry
+from .tools import (
+    BLOCKING_TOOL_NAMES,
+    OVERVIEW_MIME_TYPE,
+    OVERVIEW_RESOURCE_URI,
+    SERVER_INSTRUCTIONS,
+    ToolExecutionResult,
+    build_tool_registry,
+    load_overview_html,
+)
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
@@ -24,10 +32,11 @@ LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 class StdioMCPServer:
     """Spec-compliant MCP server over newline-delimited JSON-RPC 2.0 stdio.
 
-    Lightweight protocol methods (initialize, ping, tools/list, etc.) execute inline
-    on the stdin reader thread so pings and cancellations never stall behind blocking
-    wait_for_peer calls. Tool execution runs on a bounded worker pool with synchronized
-    stdout writes, per-request cancellation events, and clean EOF shutdown.
+    - Lightweight protocol calls (initialize, ping, tools/list, resources/list, resources/read)
+      execute inline on the stdin reader thread (<1ms latency).
+    - Fast tools (duel_overview, join_duel, conclude_duel, get_duel_status, list_duels) run on
+      a dedicated fast_executor(4) so 1.5s live overview polling is never starved.
+    - Blocking relay tools (wait_for_peer, send_and_wait) run on a dedicated wait_executor(16).
     """
 
     def __init__(
@@ -36,14 +45,16 @@ class StdioMCPServer:
         stdin: TextIO | None = None,
         stdout: TextIO | None = None,
         stderr: TextIO | None = None,
-        max_workers: int = 4,
+        fast_workers: int = 4,
+        wait_workers: int = 16,
     ) -> None:
         self.store = store
         self.definitions, self.handlers = build_tool_registry(store)
         self.stdin = stdin if stdin is not None else sys.stdin
         self.stdout = stdout if stdout is not None else sys.stdout
         self.stderr = stderr if stderr is not None else sys.stderr
-        self._max_workers = max(1, int(max_workers))
+        self._fast_workers = max(1, int(fast_workers))
+        self._wait_workers = max(1, int(wait_workers))
 
         self._stdout_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -51,7 +62,6 @@ class StdioMCPServer:
         self._cancelled_ids: set[Any] = set()
         self._shutdown_event = threading.Event()
 
-        # Ensure UTF-8 encoding on Windows pipes so non-ASCII text (e.g. Chinese/emoji) never garbles.
         for stream in (self.stdin, self.stdout, self.stderr):
             reconfigure = getattr(stream, "reconfigure", None)
             if callable(reconfigure):
@@ -61,16 +71,18 @@ class StdioMCPServer:
                     pass
 
     def serve_forever(self) -> None:
-        executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="chat-duel-worker")
+        fast_pool = ThreadPoolExecutor(max_workers=self._fast_workers, thread_name_prefix="chat-duel-fast")
+        wait_pool = ThreadPoolExecutor(max_workers=self._wait_workers, thread_name_prefix="chat-duel-wait")
         try:
             for raw_line in self.stdin:
                 line = raw_line.strip()
                 if not line:
                     continue
-                self._dispatch_raw_line(line, executor)
+                self._dispatch_raw_line(line, fast_pool, wait_pool)
         finally:
             self._trigger_shutdown()
-            executor.shutdown(wait=True)
+            fast_pool.shutdown(wait=True)
+            wait_pool.shutdown(wait=True)
 
     def _trigger_shutdown(self) -> None:
         self._shutdown_event.set()
@@ -78,7 +90,12 @@ class StdioMCPServer:
             for ev in self._active_cancels.values():
                 ev.set()
 
-    def _dispatch_raw_line(self, line: str, executor: ThreadPoolExecutor) -> None:
+    def _dispatch_raw_line(
+        self,
+        line: str,
+        fast_pool: ThreadPoolExecutor,
+        wait_pool: ThreadPoolExecutor,
+    ) -> None:
         try:
             request = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -106,14 +123,12 @@ class StdioMCPServer:
         if method.startswith("notifications/"):
             return
 
-        # Dispatch potentially blocking tools/call requests on the worker pool.
         if method == "tools/call":
             if is_notification:
                 return
-            self._submit_tool_call(req_id, params if isinstance(params, dict) else {}, executor)
+            self._submit_tool_call(req_id, params if isinstance(params, dict) else {}, fast_pool, wait_pool)
             return
 
-        # Lightweight protocol methods respond inline immediately so ping/list never queue behind waits.
         response = self.handle_request(request)
         if response is not None:
             self._write_message(response)
@@ -122,23 +137,31 @@ class StdioMCPServer:
         target_id = params.get("requestId")
         if target_id is None:
             return
+        # Only track cancellation for currently active requests to avoid leaking late cancel IDs.
         with self._state_lock:
-            self._cancelled_ids.add(target_id)
             ev = self._active_cancels.get(target_id)
             if ev is not None:
+                self._cancelled_ids.add(target_id)
                 ev.set()
 
-    def _submit_tool_call(self, req_id: Any, params: dict[str, Any], executor: ThreadPoolExecutor) -> None:
-        # Validate tool name and argument container immediately per MCP JSON-RPC -32602 rules.
+    def _submit_tool_call(
+        self,
+        req_id: Any,
+        params: dict[str, Any],
+        fast_pool: ThreadPoolExecutor,
+        wait_pool: ThreadPoolExecutor,
+    ) -> None:
         validation_error = self._validate_tool_call_params(params)
         if validation_error is not None:
             self._write_message(self._error_response(req_id, -32602, validation_error))
             return
 
+        tool_name = str(params["name"])
+        pool = wait_pool if tool_name in BLOCKING_TOOL_NAMES else fast_pool
+
         cancel_event = threading.Event()
         with self._state_lock:
-            if req_id in self._cancelled_ids or self._shutdown_event.is_set():
-                self._cancelled_ids.discard(req_id)
+            if self._shutdown_event.is_set():
                 return
             self._active_cancels[req_id] = cancel_event
 
@@ -167,7 +190,7 @@ class StdioMCPServer:
                     self._active_cancels.pop(req_id, None)
                     self._cancelled_ids.discard(req_id)
 
-        executor.submit(_worker)
+        pool.submit(_worker)
 
     def handle_raw_line(self, line: str) -> dict[str, Any] | None:
         """Synchronous helper for single-request handling in unit tests."""
@@ -212,7 +235,13 @@ class StdioMCPServer:
                     return None if is_notification else self._error_response(req_id, -32602, validation_error)
                 result = self._execute_tool_call(p_dict, None)
             elif method == "resources/list":
-                result = {"resources": []}
+                result = self._handle_resources_list()
+            elif method == "resources/read":
+                p_dict = params if isinstance(params, dict) else {}
+                uri = p_dict.get("uri")
+                if not isinstance(uri, str) or uri != OVERVIEW_RESOURCE_URI:
+                    return None if is_notification else self._error_response(req_id, -32602, f"Unknown resource URI: {uri!r}")
+                result = self._handle_resources_read(uri)
             elif method == "prompts/list":
                 result = {"prompts": []}
             else:
@@ -239,12 +268,49 @@ class StdioMCPServer:
             "protocolVersion": version,
             "capabilities": {
                 "tools": {"listChanged": False},
+                "resources": {"listChanged": False},
             },
             "serverInfo": {
                 "name": "chat-duel-mcp",
                 "version": __version__,
             },
             "instructions": SERVER_INSTRUCTIONS,
+        }
+
+    @staticmethod
+    def _handle_resources_list() -> dict[str, Any]:
+        return {
+            "resources": [
+                {
+                    "uri": OVERVIEW_RESOURCE_URI,
+                    "name": "Chat Duel Live Overview",
+                    "description": "Interactive live debate viewer for Chat Duel rooms (Antigravity MCP App).",
+                    "mimeType": OVERVIEW_MIME_TYPE,
+                    "_meta": {
+                        "ui": {
+                            "prefersBorder": False,
+                        }
+                    },
+                }
+            ]
+        }
+
+    @staticmethod
+    def _handle_resources_read(uri: str) -> dict[str, Any]:
+        html = load_overview_html()
+        return {
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": OVERVIEW_MIME_TYPE,
+                    "text": html,
+                    "_meta": {
+                        "ui": {
+                            "prefersBorder": False,
+                        }
+                    },
+                }
+            ]
         }
 
     def _validate_tool_call_params(self, params: dict[str, Any]) -> str | None:
@@ -261,6 +327,14 @@ class StdioMCPServer:
         arguments = params.get("arguments") or {}
         try:
             payload = self.handlers[name](arguments, cancel_event)
+            if isinstance(payload, ToolExecutionResult):
+                resp: dict[str, Any] = {
+                    "content": [{"type": "text", "text": payload.text}],
+                    "isError": False,
+                }
+                if payload.structured_content is not None:
+                    resp["structuredContent"] = payload.structured_content
+                return resp
             return {
                 "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
                 "isError": False,

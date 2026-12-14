@@ -1,4 +1,4 @@
-"""Command-line interface for chat-duel-mcp (serve, install, uninstall, status, rooms, transcript)."""
+"""Command-line interface for chat-duel-mcp (serve, install, uninstall, status, rooms, transcript, watch)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from . import __version__
 from .installer import get_client_specs, inspect_clients, install_client, uninstall_client
 from .protocol import StdioMCPServer
 from .store import DuelStore, resolve_default_db_path, resolve_default_transcripts_dir
+from .watch import run_watch_server
 
 
 def _ensure_utf8_stdio() -> None:
@@ -70,6 +71,18 @@ def _build_parser() -> argparse.ArgumentParser:
     # transcript
     p_tr = sub.add_parser("transcript", parents=[common], help="Export and print the Markdown transcript for a room.")
     p_tr.add_argument("room_id", help="Room ID to export.")
+    p_tr.add_argument("--lang", default=None, help="Optional language override (e.g. zh, en, fr).")
+
+    # watch
+    p_watch = sub.add_parser(
+        "watch",
+        parents=[common],
+        help="Start a local read-only web overview viewer (127.0.0.1) for Cursor/Codex/Windsurf/Gemini CLI.",
+    )
+    p_watch.add_argument("room_id", nargs="?", default=None, help="Optional room ID to focus.")
+    p_watch.add_argument("--port", type=int, default=0, help="Localhost port (default: 0 = auto free port).")
+    p_watch.add_argument("--lang", default=None, help="Optional UI language override (e.g. zh, en, fr).")
+    p_watch.add_argument("--open", action="store_true", help="Open the live viewer URL in your default browser.")
 
     return parser
 
@@ -139,11 +152,20 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Error: database not found at {db_path}. No duels recorded yet.", file=sys.stderr)
                 return 1
             store = DuelStore(db_path=db_path)
-            path = store.export_transcript(args.room_id)
+            path = store.export_transcript(args.room_id, locale=args.lang)
             print(f"Saved transcript: {path}")
             print()
             print(path.read_text(encoding="utf-8"))
             return 0
+
+        if cmd == "watch":
+            return run_watch_server(
+                db_path=db_arg,
+                room_id=args.room_id,
+                port=args.port,
+                locale=args.lang,
+                open_browser=args.open,
+            )
 
         parser.print_help()
         return 1
