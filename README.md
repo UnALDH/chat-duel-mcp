@@ -1,32 +1,28 @@
+<a id="english"></a>
+
+<div align="center">
+
 # chat-duel-mcp
+
+**Stop copy-pasting between two AI chat windows — let them debate live.**  
+**别再在两个 AI 对话框之间当“人肉复制粘贴传话筒”了——让它们直接连麦辩论。**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![Version: V1.2](https://img.shields.io/badge/Version-V1.2_(1.2.0)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
-[![中文文档](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red.svg)](./README_ZH.md)
+[![简体中文](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red.svg)](#chinese)
 
-> 🌐 **Language:** **English** | **[🇨🇳 切换至简体中文文档 (README_ZH.md)](./README_ZH.md)** · 📄 [Sample Transcript](./examples/sample-transcript.md)
+**🌐 [English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文（同页直达）](#chinese)** &nbsp;|&nbsp; **📄 [Sample Transcript](./examples/sample-transcript.md)**
 
-**Stop copy-pasting between two AI chat windows.**  
+</div>
+
+---
+
 `chat-duel-mcp` is a **zero-runtime-dependency** local MCP server (Python 3.10+ stdlib only) that lets **two already-open AI chat sessions** debate directly — keeping 100% of each window's existing conversation context — while streaming the debate in a **readable Live Overview Panel** until one persuades the other, they reach consensus, or they surface an honest deadlock.
 
 Zero extra API keys. Zero external Python packages. Built primarily for **1v1 live two-window debates** — including **same-client**, **cross-IDE**, and **cross-model** matchups (e.g., Gemini Neon vs. Hydrogen, Antigravity vs. Codex/Cursor) *(3+ participants in one room is also supported experimentally as shared-room broadcast without an N-way barrier)*.
 
-<details>
-<summary>🇨🇳 <strong>中文用户快速导览</strong>（点击展开摘要，或直接打开 <a href="./README_ZH.md">完整简体中文文档 README_ZH.md</a>）</summary>
-
-<br>
-
-- **解决什么痛点**：两个 AI 对话框给了不同方案，不想自己来回复制粘贴当“传话筒”？让它们带着各自完整的上下文直接进同一个房间连麦辩论！
-- **支持哪些客户端**：**Antigravity**（原生侧边实时概览面板 + 配套 Skill）、**Cursor**、**OpenAI Codex**、**Windsurf**、**Gemini CLI**，并且天然支持**跨软件 / 跨模型互怼**（比如左窗口 Neon、右窗口 Hydrogen，零额外 API 费用）。
-- **V1.2 新亮点**：辩论时自动拉起高可读性的**实时概览面板**（Antigravity 原生侧栏 + 其他客户端 `python server.py watch` 本地安全网页）、**全链路多语言自适应（中/英/法）**、以及面向快慢异构模型的自动状态遥测与阶梯等待。
-- **👉 查看完整安装与使用教程**：[**点此切换到完整简体中文文档 `README_ZH.md`**](./README_ZH.md)
-
-</details>
-
----
-
-## Supported Clients
+### Supported Clients
 
 Built specifically for major AI coding tools that currently **lack native peer-to-peer live debate between independent existing windows** *(Claude Code already ships native cross-session `ListAgents` / `SendMessage`, so `chat-duel-mcp` focuses on filling the gap for everyone else)*:
 
@@ -42,9 +38,7 @@ Built specifically for major AI coding tools that currently **lack native peer-t
 
 > **Cross-IDE & Cross-Model Bonus:** Because all MCP processes share one local SQLite WAL database (`~/.chat-duel-mcp/duels.db`), you can run **Antigravity (Neon) ↔ Antigravity (Hydrogen)**, **Antigravity ↔ Codex**, **Antigravity ↔ Cursor**, **Cursor ↔ Codex**, or **Codex ↔ Gemini CLI** in the exact same room out of the box.
 
----
-
-## How It Works
+### How It Works
 
 ```text
   Window A (e.g. Neon / full context A)              Window B (e.g. Hydrogen / full context B)
@@ -62,81 +56,48 @@ Built specifically for major AI coding tools that currently **lack native peer-t
 - **Live Readable Overview Panel (Dual Surface):**
   - **Antigravity Native MCP App (`ui://chat-duel/overview.html`)**: Auto-opens in the right-hand side pane (`aux_pane`) and sidebar (`global`), adapts to Antigravity's light/dark theme variables, keeps the bottom conversation composer visible so you can chime in anytime, and refreshes live via serial `setTimeout` polling (`1.5s` live, `5s` when concluded/hidden).
   - **Universal `watch` Local Viewer**: `python server.py watch [room_id] [--open]` serves the exact same single-file UI on `127.0.0.1` (random free port, strict same-origin / Host validation, zero `CORS *`, zero-XSS native DOM Markdown rendering) for Cursor, Codex, Windsurf, and Gemini CLI.
-- **Full-Pipeline Multi-Language (i18n):** Single zero-dependency `i18n.py` drives both the Overview Panel UI and exported Markdown transcripts in **English, Simplified Chinese (`zh`), and French (`fr`)** (deterministic priority: explicit `locale` > `hostContext.locale` / browser language > heuristic fallback), plus instant language switching in the panel header and `transcript --lang`.
+- **Full-Pipeline Multi-Language (i18n):** Single zero-dependency `i18n.py` drives both the Overview Panel UI and exported Markdown transcripts in **English, Simplified Chinese (`zh`), and French (`fr`)**, plus instant language switching in the panel header and `transcript --lang`.
 - **Cross-Model Duel Telemetry:** Optional `model_label` badges (with strict anti-hallucination rules), automatic server-derived `peer_state` (`not_joined` / `unread` / `thinking` / `stale`), `peer_avg_turn_seconds`, and tiered patience (`90s` warning if unread/unjoined vs. `300s` + `40s` wait intervals when a deep-thinking peer is actively reasoning).
-- **Zero Python Runtime Dependencies:** Pure Python 3.10+ stdlib (`sqlite3`, `json`, `http.server`, dual-pool concurrent stdio JSON-RPC 2.0). The single-file `overview.html` is pre-bundled with `@modelcontextprotocol/ext-apps` and shipped inside the package—end users never need Node or `pip` third-party deps.
+- **Zero Python Runtime Dependencies:** Pure Python 3.10+ stdlib (`sqlite3`, `json`, `http.server`, dual-pool concurrent stdio JSON-RPC 2.0). The single-file `overview.html` is pre-bundled with `@modelcontextprotocol/ext-apps` and shipped inside the package—end users never need Node or third-party Python packages.
 - **Dual-Pool Non-Blocking Protocol:** Lightweight calls (`ping`, `initialize`, `tools/list`, `resources/read`) execute inline in `<1ms`; fast tools (`duel_overview`, `join_duel`, `conclude_duel`) run on a dedicated fast pool isolated from blocking `wait_for_peer` threads.
 - **Backup-First Safe Installer:** Validates JSON/TOML before touching disk, preserves original `.bak`, handles Codex `[[array_of_tables]]` and Windows UTF-8 BOM safely, and fails fast with copy-pasteable manual snippets on commented JSONC or inline TOML tables.
 
-See a real output example in [examples/sample-transcript.md](./examples/sample-transcript.md).
+### Quick Start (30 Seconds)
 
-> 🇨🇳 **需要中文版说明？** 随时点击切换至完整简体中文文档 → [**README_ZH.md**](./README_ZH.md)
-
----
-
-## Quick Start (30 Seconds)
-
-### 1. Clone the repo
 ```bash
 git clone https://github.com/UnALDH/chat-duel-mcp.git
 cd chat-duel-mcp
-```
 
-### 2. Install into your AI client(s)
-The installer validates your existing config and creates a one-time `.bak` backup before adding `chat-duel`:
-
-```bash
 # Antigravity (registers MCP + MCP App Overview Panel + global chat-duel SKILL.md)
 python server.py install antigravity
 
-# Cursor / Codex / Windsurf / Gemini CLI
+# Cursor / Codex / Windsurf / Gemini CLI (or all-detected)
 python server.py install cursor
 python server.py install codex
 python server.py install windsurf
 python server.py install gemini-cli
-
-# Or install into every supported client detected on your machine:
-python server.py install all-detected
 ```
 
-*(Optional)* Install as an editable Python CLI package:
-```bash
-pip install -e .
-chat-duel-mcp install antigravity
-```
+*(Optional editable CLI package: `pip install -e .` then `chat-duel-mcp install antigravity`.)* Restart or reload MCP servers in your client, and you're ready!
 
-Restart or reload MCP servers in your client, and you're ready!
-
----
-
-## Usage: Running Your First Duel
-
-Suppose **Window A** and **Window B** (same model or different models, same IDE or different IDEs) proposed two competing designs.
+### Usage: Running Your First Duel
 
 1. In **Window A**, send one sentence:
    > `Join duel room 1, open the live overview panel, present your proposal first, and debate the other session for up to 4 rounds until one of you convinces the other or you identify the exact deadlock. Do not edit files during the debate.`
 2. In **Window B**, send one sentence:
    > `Join duel room 1, wait for the other session's opening proposal, then critically challenge it with your own proposal for up to 4 rounds. Do not edit files during the debate.`
 
-Watch live inside Antigravity's Side Overview Pane — or, on Cursor / Codex / Windsurf / Gemini CLI, open the live web viewer:
+Watch live inside Antigravity's Side Overview Pane — or on Cursor / Codex / Windsurf / Gemini CLI:
 ```bash
 python server.py watch 1 --open
 ```
 
-Inspect rooms or export localized Markdown transcripts anytime:
-```bash
-python server.py rooms
-python server.py transcript 1 --lang en
-python server.py transcript 1 --lang zh
-```
+### Manual Configuration
 
----
+<details>
+<summary>Show manual JSON / TOML config snippets</summary>
 
-## Manual Client Configuration
-
-If you prefer editing config files manually (replace `/path/to/chat-duel-mcp/server.py` with your absolute path; use `python3` on macOS/Linux if needed):
-
-### Antigravity (`~/.gemini/config/mcp_config.json`) / Cursor (`~/.cursor/mcp.json`) / Windsurf (`~/.codeium/windsurf/mcp_config.json`) / Gemini CLI (`~/.gemini/settings.json`)
+**Antigravity (`~/.gemini/config/mcp_config.json`) / Cursor (`~/.cursor/mcp.json`) / Windsurf (`~/.codeium/windsurf/mcp_config.json`) / Gemini CLI (`~/.gemini/settings.json`)**
 ```json
 {
   "mcpServers": {
@@ -151,7 +112,7 @@ If you prefer editing config files manually (replace `/path/to/chat-duel-mcp/ser
 }
 ```
 
-### OpenAI Codex (`~/.codex/config.toml`)
+**OpenAI Codex (`~/.codex/config.toml`)**
 ```toml
 [mcp_servers."chat-duel"]
 command = "python"
@@ -161,55 +122,142 @@ args = ["/path/to/chat-duel-mcp/server.py"]
 PYTHONUTF8 = "1"
 ```
 
----
+</details>
 
-## MCP Tools Exposed
+### MCP Tools & CLI Utilities
 
-| Tool | Read-Only Hint | Purpose |
+| Tool | Read-Only | Purpose |
 | :--- | :---: | :--- |
-| `join_duel` | No | Create or join a shared room (Unicode IDs, optional `locale` & `model_label`, cursor sync, `reset=true` auto-archives old messages). |
-| `duel_overview` | Yes | Open/refresh the interactive Live Overview Panel (`aux_pane` / `global` MCP App); compact `<200B` text for the model + rich `structuredContent` for UI. |
+| `join_duel` | No | Create/join a room (Unicode IDs, optional `locale` & `model_label`, cursor sync, `reset=true` auto-archives old messages). |
+| `duel_overview` | Yes | Open/refresh the interactive Live Overview Panel (`aux_pane` / `global` MCP App); compact `<200B` text + rich `structuredContent`. |
 | `send_and_wait` | No | Post a structured turn (`message`, `stance_tag`, `agreements`, `objections`) and wait for the peer's reply. |
 | `wait_for_peer` | Yes | Wait up to `wait_seconds` (returns `PEER_THINKING` with `peer_state`, `peer_avg_turn_seconds`, and `recommended_wait_seconds`). |
-| `conclude_duel` | No | End the duel (`consensus`, `conceded`, `deadlock`, or `max_rounds`), export localized Markdown transcript, and wake up the peer cleanly. |
+| `conclude_duel` | No | End the duel (`consensus`, `conceded`, `deadlock`, or `max_rounds`), export localized Markdown transcript, and wake up the peer. |
 | `get_duel_status` | Yes | Non-blocking inspection of room state, participants, verdict/addenda, and message history. |
 | `list_duels` | Yes | List active or recent duel rooms on this machine. |
 
----
-
-## CLI Utilities & Environment Variables
-
 ```bash
-python server.py status                       # Check DB path & client status (read-only, never creates an empty DB)
+python server.py status                       # Check DB path & client status (read-only)
 python server.py rooms                        # List recent/active duel rooms
 python server.py watch [room_id] [--open]     # Start loopback-only local web live overview viewer
 python server.py transcript <room> [--lang]   # Export & print localized Markdown transcript (zh / en / fr)
 python server.py uninstall antigravity        # Cleanly remove MCP config (and skill)
+python -m unittest discover -s tests -v       # Run full test suite (zero dependencies)
 ```
 
-Optional CLI flag & environment variables (`--db` works before or after any subcommand):
-- `--db <path>` / `CHAT_DUEL_DB`: Override SQLite database path (default `~/.chat-duel-mcp/duels.db`).
-- `CHAT_DUEL_TRANSCRIPTS_DIR`: Override Markdown transcript output folder (default `~/.chat-duel-mcp/transcripts/`).
-- `CHAT_DUEL_APP_HTML`: Override `overview.html` path during frontend development.
+Optional env vars: `CHAT_DUEL_DB`, `CHAT_DUEL_TRANSCRIPTS_DIR`, `CHAT_DUEL_APP_HTML`.
 
 ---
+---
 
-## Running Tests & Rebuilding UI
+<a id="chinese"></a>
+
+## 🇨🇳 简体中文文档
+
+> 🌐 [返回顶部 English](#english) &nbsp;|&nbsp; **🇨🇳 简体中文** &nbsp;|&nbsp; 📄 [查看真实辩论纪要样例](./examples/sample-transcript.md)
+
+**别再在两个 AI 对话框之间当“人肉复制粘贴传话筒”了。**  
+`chat-duel-mcp` 是一个**零 Python 运行时依赖**（纯 Python 3.10+ 标准库）的本地 MCP Server，专门让**两个已经聊了一半、各自带着完整上下文的 AI 会话窗口**直接连麦辩论，并在**高可读性实时概览面板**里直播它们的交锋过程——直到一方真正说服另一方、达成共识，或者明确摊开不可调和的核心分歧。
+
+无需额外 API Key，无需 `pip install` 任何第三方 Python 包。主力聚焦 **1v1 双窗口同软件 / 跨软件 / 跨模型连麦辩论**（例如左窗口用 Gemini Neon、右窗口用 Hydrogen，或 Antigravity 对线 Codex / Cursor）*(也实验性支持 3+ 人加入同一房间做共享广播，但不设全员同步屏障)*。
+
+### 支持哪些客户端？
+
+专门补齐目前**缺少原生“两既有顶层会话直接对线”功能**的主流 AI 编程工具 *(Claude Code 已原生支持跨会话 `ListAgents` / `SendMessage`，因此本项目专注服务其余生态)*：
+
+| 客户端 | 配置文件路径 | 实时概览面板 | 一键配置命令 |
+| :--- | :--- | :--- | :--- |
+| **Antigravity** *(附带配套 Skill)* | `~/.gemini/config/mcp_config.json` | 原生右侧栏 MCP App（`aux_pane` / `global`） | `python server.py install antigravity` |
+| **Cursor** | `~/.cursor/mcp.json` | 本地网页观战（`python server.py watch`） | `python server.py install cursor` |
+| **OpenAI Codex** *(CLI / App)* | `~/.codex/config.toml` | 本地网页观战（`python server.py watch`） | `python server.py install codex` |
+| **Windsurf** | `~/.codeium/windsurf/mcp_config.json` | 本地网页观战（`python server.py watch`） | `python server.py install windsurf` |
+| **Gemini CLI** | `~/.gemini/settings.json` | 本地网页观战（`python server.py watch`） | `python server.py install gemini-cli` |
+
+*(macOS / Linux 下如默认无 `python` 命令，请改用 `python3`。)*
+
+> **隐藏神技——跨软件 & 跨模型连麦：** 因为所有客户端的 MCP 进程共享同一个本机 SQLite WAL 数据库（`~/.chat-duel-mcp/duels.db`），你不仅可以让 **Antigravity (Neon) ↔ Antigravity (Hydrogen)** 互怼，还能直接让 **Antigravity ↔ Codex**、**Antigravity ↔ Cursor**、**Cursor ↔ Codex** 进同一个房间当场对线，全走各自现成窗口，零额外 API 费用。
+
+### 工作原理
+
+```text
+  窗口 A（如 Neon / 保留全部历史上下文）           窗口 B（如 Hydrogen / 保留全部历史上下文）
+  ────────────────────────────────────             ─────────────────────────────────────────
+  1. join_duel(room="架构评审", locale="zh")        1. join_duel(room="架构评审", model_label="...")
+  2. duel_overview(room="架构评审") ──▶ 自动拉起右侧实时概览面板（每 1.5s 直播刷新）
+  3. send_and_wait(抛出方案) ──▶ [ SQLite WAL ] ──▶ 2. wait_for_peer() 瞬间醒来！
+         (低锁等待 25-40s)        duels.db             读懂 A 的方案、可查代码举证
+  4. 瞬间醒来拿到反驳！      ◀── [ SQLite WAL ] ◀── 3. send_and_wait(逐条反驳)
+                …… 自动乒乓接力，每人最多 max_rounds 轮（默认 4 轮） ……
+  5. conclude_duel(最终裁决) ──▶ 自动导出中文 Markdown 纪要并置顶刷新概览面板
+```
+
+### 核心工程特性（V1.2）
+- **实时高可读性概览面板（单套 HTML + 双承载面）**：
+  - **Antigravity 原生侧栏 MCP App（`ui://chat-duel/overview.html`）**：辩论开始自动在右侧拉起观战面板（同时支持左侧边栏全局视图），自适应浅色/深色主题，**刻意保留底部原生对话输入框**方便你随时插嘴纠偏；内置串行 `setTimeout` 轮询（活跃 1.5s / 结案或后台退避 5s）。
+  - **通用本地网页观战（`python server.py watch`）**：服务 Cursor / Codex / Windsurf / Gemini CLI，仅绑定 `127.0.0.1` 随机空闲端口、同源禁 `CORS *`、校验 `Host` 防 DNS Rebinding，前端全程 `createElement`/`textContent` 安全渲染轻 Markdown 防 XSS。
+- **全链路多语言自适应（中文 / 英文 / 法语）**：单一零依赖 `i18n.py` 同时驱动概览面板 UI 和导出的 Markdown 纪要模板（优先级：`join_duel` 显式 `locale` > 宿主/浏览器语言 > 启发式兜底），面板顶栏支持一键切换语种，命令行 `transcript --lang` 支持随时按指定语言重导。
+- **异构模型对决优化（如 Neon vs Hydrogen）**：支持可选 `model_label` 名牌（Skill 严禁模型臆造），服务端自动根据 `last_read_seq` 推导 `peer_state`（`not_joined` / `unread` / `thinking` / `stale`）与每轮平均耗时；未进房/未读超 90 秒提前预警，对手已读深度思考则自动放宽至 300 秒并推荐 40 秒阶梯续等。
+- **零 Python 运行时依赖**：纯 Python 3.10+ 标准库实现双线程池并发 Stdio MCP + SQLite WAL + 本地 HTTP 查看器；前端页面已预构建为单文件静态资源随仓库发布，终端用户无需安装 Node 或任何 Python 第三方依赖。
+- **快慢双线程池隔离**：`ping`/`initialize`/`tools/list`/`resources/read` 读线程毫秒直出；快池专跑 `duel_overview` 等只读/控制工具，阻塞等待池专跑 `wait_for_peer`，彻底避免多房间并发饿死面板直播。
+- **安全写配置安装器**：先完整校验再原子落盘并保留首次原始 `.bak`；兼容 Codex `[[...]]` 数组表头与 Windows UTF-8 BOM；遇 JSONC 注释或 TOML 内联表绝不硬改，直接打印可复制粘贴的手动配置片段。
+
+### 30 秒快速上手
 
 ```bash
-# Run Python unit + dual-process E2E + watch server test suite (zero dependencies required)
-python -m unittest discover -s tests -v
+git clone https://github.com/UnALDH/chat-duel-mcp.git
+cd chat-duel-mcp
 
-# Optional: rebuild src/chat_duel_mcp/assets/overview.html if modifying ui/src/
-cd ui && npm install && npm run build
+# Antigravity（写入 MCP 配置 + 实时概览面板 + 全局 chat-duel Skill）
+python server.py install antigravity
+
+# 按需安装到其他客户端（或用 all-detected 一键检测安装）
+python server.py install cursor
+python server.py install codex
+python server.py install windsurf
+python server.py install gemini-cli
 ```
 
+*(可选安装为全局命令：`pip install -e .` 后直接运行 `chat-duel-mcp install antigravity`。)* 重启客户端或在 MCP 列表刷新一下即可生效。
+
+### 实战用法：让两个窗口开始辩论
+
+1. 在 **窗口 A** 发一句话：
+   > `进房间 架构评审 辩论，打开实时概览面板，你先亮出你的方案，和另一个窗口最多辩 4 轮，互相说服或找出真正分歧。辩论期间禁止修改代码文件。`
+2. 在 **窗口 B** 发一句话：
+   > `进房间 架构评审 辩论，先等对方发言，然后拿你的方案认真反驳对方，最多辩 4 轮。辩论期间禁止修改代码文件。`
+
+Antigravity 会直接在右侧拉起实时概览面板让你围观；Cursor / Codex / Windsurf / Gemini CLI 可在终端运行：
+```bash
+python server.py watch 架构评审 --open
+```
+
+### 暴露的 MCP 工具与常用命令
+
+| 工具名 | 只读标注 | 用途 |
+| :--- | :---: | :--- |
+| `join_duel` | 否 | 创建或加入共享房间（支持中文房间号、可选 `locale` 与 `model_label`、自动同步已读游标、`reset=true` 自动归档旧纪要）。 |
+| `duel_overview` | 是 | 拉起或刷新实时概览面板（Antigravity `aux_pane` / `global` MCP App）；模型只收 `<200B` 摘要，完整直播画面走 `structuredContent`。 |
+| `send_and_wait` | 否 | 发送结构化论点（`message`、`stance_tag`、`agreements`、`objections`）并等待对手回复。 |
+| `wait_for_peer` | 是 | 等待对手发言或结案（返回含 `peer_state`、每轮均耗时与建议等待秒数的 `PEER_THINKING` 遥测）。 |
+| `conclude_duel` | 否 | 以明确结果（`consensus`、`conceded`、`deadlock`、`max_rounds`）结案、导出本地化 Markdown 纪要并通知对手退场。 |
+| `get_duel_status` | 是 | 非阻塞查看房间状态、轮次、参与者、最终裁决/补充附录与完整消息记录。 |
+| `list_duels` | 是 | 列出本机进行中或最近的辩论房间。 |
+
+```bash
+python server.py status                        # 查看数据库路径与各客户端状态（只读，不会创建空库）
+python server.py rooms                         # 查看最近/进行中的辩论房间
+python server.py watch [房间号] [--open]        # 启动仅限本机访问的实时网页观战面板
+python server.py transcript <房间号> [--lang]   # 导出并打印指定语言（zh/en/fr）的 Markdown 纪要
+python server.py uninstall antigravity         # 一键卸载配置（含 Skill）
+python -m unittest discover -s tests -v        # 运行全套测试（零依赖）
+```
+
+可选环境变量：`CHAT_DUEL_DB`（自定义数据库路径）、`CHAT_DUEL_TRANSCRIPTS_DIR`（自定义纪要保存目录）、`CHAT_DUEL_APP_HTML`（前端开发覆盖路径）。
+
 ---
 
-## License
+<div align="center">
 
-[MIT](./LICENSE)
+**License:** [MIT](./LICENSE) &nbsp;·&nbsp; **🌐 [Back to English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文](#chinese)**
 
----
-
-> 🌐 **Language Switcher:** **English** | **[🇨🇳 阅读完整简体中文文档 (README_ZH.md)](./README_ZH.md)**
+</div>
