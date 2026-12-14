@@ -12,7 +12,7 @@
 [![Version: V1.2](https://img.shields.io/badge/Version-V1.2_(1.2.0)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
 [![简体中文](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red.svg)](#chinese)
 
-**🌐 [English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文（同页直达）](#chinese)** &nbsp;|&nbsp; **📄 [Sample Transcript](./examples/sample-transcript.md)**
+**🌐 [English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文](#chinese)** &nbsp;|&nbsp; **📄 [Sample Transcript](./examples/sample-transcript.md)**
 
 </div>
 
