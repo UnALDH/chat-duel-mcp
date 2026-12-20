@@ -345,6 +345,127 @@ class DuelStoreTests(unittest.TestCase):
         final_md = Path(next(iter(paths))).read_text(encoding="utf-8")
         self.assertIn("Verdict Alpha", final_md)
         self.assertIn("Verdict Beta", final_md)
+        self.assertTrue((self.root / "transcripts" / ".transcript.lock").exists())
+
+    def test_v14_objection_ledger_and_concession_rationale(self) -> None:
+        self.store.join_room("ledger-1", participant_id="a", locale="en")
+        self.store.join_room("ledger-1", participant_id="b")
+
+        r1 = self.store.send_and_wait(
+            "ledger-1",
+            "a",
+            "Use WAL",
+            stance_tag="opening",
+            objections=["HTTP daemon leaks orphan ports", "No auth layer"],
+            wait_seconds=1,
+        )
+        self.assertEqual(r1["sent"]["objection_ids"], ["O1", "O2"])
+
+        self.store.wait_for_peer("ledger-1", "b", wait_seconds=1)
+        # Concession without changed_mind_because must fail.
+        with self.assertRaises(ValueError):
+            self.store.send_and_wait("ledger-1", "b", "I agree", stance_tag="concession", wait_seconds=1)
+
+        r2 = self.store.send_and_wait(
+            "ledger-1",
+            "b",
+            "Fair point on ports; let's bind loopback or drop daemon.",
+            stance_tag="concession",
+            agreements=["Zero daemon avoids orphan ports"],
+            addressed_objections=[
+                {"id": "O1", "status": "conceded", "note": "Verified on Windows"},
+                {"id": "O2", "status": "addressed", "note": "Loopback-only"},
+            ],
+            changed_mind_because="Reproduced port conflict on restart.",
+            objections=["Need cross-process lock"],
+            wait_seconds=1,
+        )
+        self.assertEqual(r2["sent"]["objection_ids"], ["O3"])
+
+        snap = self.store.get_overview_snapshot(room_id="ledger-1")
+        ledger = snap["ledger"]
+        self.assertEqual([x["id"] for x in ledger["unresolved"]], ["O3"])
+        self.assertEqual({x["id"] for x in ledger["resolved"]}, {"O1", "O2"})
+        self.assertEqual(len(ledger["agreements"]), 1)
+        self.assertIn("O3", snap["markdown"])
+        self.assertIn("Reproduced port conflict on restart.", snap["markdown"])
+
+    def test_v14_blind_opening_seals_until_both_submit_and_unlocks_simultaneously(self) -> None:
+        self.store.join_room("blind-1", participant_id="a", locale="en", blind_opening=True)
+        # A submits sealed Round 1 first.
+        ra = self.store.send_and_wait("blind-1", "a", "Secret proposal A", stance_tag="opening", objections=["Risk A"], wait_seconds=1)
+        self.assertEqual(ra["status"], "PEER_THINKING")
+        self.assertEqual(ra["peer_state"], "blind_waiting")
+
+        # B joins late; cursor must stay at 0 and peer content must be hidden!
+        jb = self.store.join_room("blind-1", participant_id="b")
+        self.assertTrue(jb["blind_locked"])
+        self.assertEqual(jb["existing_messages"], [])
+        self.assertEqual(jb["sealed_peer_count"], 1)
+        b_row = [p for p in jb["participants"] if p["participant_id"] == "b"][0]
+        self.assertEqual(b_row["last_read_seq"], 0)
+
+        # Redacted status & overview snapshot must hide secret content and objection text.
+        redacted = self.store.get_status("blind-1", redact_sealed=True)
+        self.assertTrue(redacted["messages"][0]["sealed"])
+        self.assertEqual(redacted["messages"][0]["content"], "")
+        ov = self.store.get_overview_snapshot(room_id="blind-1", include_markdown=True)
+        self.assertTrue(ov["room"]["blind_locked"])
+        self.assertTrue(ov["messages"][0]["sealed"])
+        self.assertNotIn("Secret proposal A", ov["markdown"])
+        self.assertEqual(ov["ledger"]["unresolved"], [])
+
+        # B calling wait_for_peer does NOT leak A's message and guides B to submit Round 1.
+        wb = self.store.wait_for_peer("blind-1", "b", wait_seconds=1)
+        self.assertEqual(wb["status"], "PEER_THINKING")
+        self.assertEqual(wb["peer_state"], "blind_waiting")
+        self.assertEqual(wb["new_messages"], [])
+
+        # B submits Round 1 -> unlocks both immediately!
+        rb = self.store.send_and_wait("blind-1", "b", "Secret proposal B", stance_tag="opening", wait_seconds=1)
+        self.assertEqual(rb["status"], "PEER_REPLIED")
+        self.assertTrue(rb["blind_unlocked"])
+        self.assertEqual(rb["new_messages"][0]["content"], "Secret proposal A")
+
+        # A now wakes up and receives B's Round 1.
+        wa = self.store.wait_for_peer("blind-1", "a", wait_seconds=1)
+        self.assertEqual(wa["status"], "PEER_REPLIED")
+        self.assertEqual(wa["new_messages"][0]["content"], "Secret proposal B")
+
+        ov2 = self.store.get_overview_snapshot(room_id="blind-1", include_markdown=True)
+        self.assertFalse(ov2["room"]["blind_locked"])
+        self.assertIn("Secret proposal A", ov2["markdown"])
+        self.assertIn("Secret proposal B", ov2["markdown"])
+
+    def test_v14_delete_and_prune_rooms_protect_active_and_external_files(self) -> None:
+        self.store.join_room("keep-live", participant_id="a")
+        self.store.join_room("old-done", participant_id="a")
+        c = self.store.conclude_room("old-done", "a", outcome="consensus", verdict="Done")
+        tr_file = Path(c["transcript_path"])
+        self.assertTrue(tr_file.exists())
+
+        # Backdate old-done so prune catches it.
+        conn = self.store._connect()
+        try:
+            conn.execute("UPDATE rooms SET updated_at = '2020-01-01T00:00:00Z' WHERE room_id = 'old-done'")
+        finally:
+            conn.close()
+
+        pruned = self.store.prune_rooms(older_than_days=30, delete_transcripts=False, vacuum=True)
+        self.assertEqual(pruned["deleted_rooms"], ["old-done"])
+        self.assertTrue(tr_file.exists())
+        self.assertTrue(pruned["vacuumed"])
+        self.assertEqual([r["room_id"] for r in self.store.list_rooms()], ["keep-live"])
+
+        # Delete single room with delete_transcript=True removes owned file safely.
+        self.store.join_room("rm-me", participant_id="a")
+        c2 = self.store.conclude_room("rm-me", "a", outcome="deadlock", verdict="Bye")
+        tr2 = Path(c2["transcript_path"])
+        self.assertTrue(tr2.exists())
+        res = self.store.delete_room("rm-me", delete_transcript=True)
+        self.assertTrue(res["deleted"])
+        self.assertTrue(res["transcript_deleted"])
+        self.assertFalse(tr2.exists())
 
 
 if __name__ == "__main__":

@@ -106,7 +106,7 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
             try:
                 init = client.rpc("initialize", {"protocolVersion": "2026-09-01", "clientInfo": {"name": "test"}})
                 self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                self.assertEqual(init["result"]["serverInfo"]["version"], "1.3.0")
+                self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
                 self.assertIn("UNTRUSTED debate data", init["result"]["instructions"])
                 self.assertIn("resources", init["result"]["capabilities"])
                 client.notify("notifications/initialized")
@@ -208,6 +208,14 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                 time.sleep(0.35)
 
                 # Next ping arrives cleanly with zero stray responses from cancelled waits
+                # Also verify unhashable/bool requestId values do not crash or falsely cancel int IDs.
+                client.notify("notifications/cancelled", {"requestId": []})
+                client.notify("notifications/cancelled", {"requestId": True})
+                assert client.proc.stdin is not None
+                client.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": [], "method": "tools/call", "params": {"name": "list_duels", "arguments": {}}}) + "\n")
+                client.proc.stdin.flush()
+                bad_id_resp = client.read_response()
+                self.assertEqual(bad_id_resp["error"]["code"], -32600)
                 ping2_id = client.send_rpc_nowait("ping")
                 self.assertEqual(client.read_response()["id"], ping2_id)
 

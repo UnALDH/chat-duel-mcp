@@ -16,8 +16,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check SKILL.md single source of truth
@@ -26,22 +26,23 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   ui-and-package:
-    name: UI Bundle & Wheel Check
+    name: UI Tests, Bundle & Wheel Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Rebuild overview.html and verify no drift
+      - name: Test Markdown renderer, rebuild overview.html, and verify no drift
         working-directory: ui
         run: |
           npm ci
+          npm test
           npm run build
           git diff --exit-code ../src/chat_duel_mcp/assets/overview.html
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
       - name: Build sdist & wheel and verify packaged assets

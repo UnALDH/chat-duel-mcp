@@ -56,7 +56,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = data["project"]
         self.assertEqual(project["version"], __version__)
-        self.assertEqual(project["version"], "1.3.0")
+        self.assertEqual(project["version"], "1.4.0")
         self.assertIsInstance(project["keywords"], list)
         self.assertIsInstance(project["classifiers"], list)
         self.assertEqual(project["dependencies"], [])
@@ -175,7 +175,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
             rc = cli_main(["status", "--db", str(missing_db)])
         self.assertEqual(rc, 0)
         self.assertFalse(missing_db.exists())
-        self.assertEqual(json.loads(buf.getvalue())["version"], "1.3.0")
+        self.assertEqual(json.loads(buf.getvalue())["version"], "1.4.0")
 
         # Create a room and test `transcript --lang fr`
         db_path = self.fake_home / "duels.db"
@@ -190,6 +190,74 @@ class PackagingAndInstallerTests(unittest.TestCase):
         out = buf2.getvalue()
         self.assertIn("Compte rendu Chat Duel", out)
         self.assertIn("🚀", out)
+
+    def test_v14_vscode_zed_cline_roocode_adapters_and_uvx_detection(self) -> None:
+        # VS Code uses "servers" with type="stdio"
+        vs_res = install_client("vscode", home=self.fake_home)
+        vs_data = json.loads(Path(vs_res["config_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(vs_data["servers"][SERVER_KEY]["type"], "stdio")
+        uninstall_client("vscode", home=self.fake_home)
+        vs_after = json.loads(Path(vs_res["config_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn(SERVER_KEY, vs_after["servers"])
+
+        # Zed uses "context_servers" with command={path, args, env}
+        zed_res = install_client("zed", home=self.fake_home)
+        zed_data = json.loads(Path(zed_res["config_path"]).read_text(encoding="utf-8"))
+        self.assertIn("path", zed_data["context_servers"][SERVER_KEY]["command"])
+        # JSONC in Zed fails fast printing context_servers snippet
+        Path(zed_res["config_path"]).write_text('{\n // comment\n "context_servers": {}\n}\n', encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            install_client("zed", home=self.fake_home)
+        self.assertIn('"context_servers"', str(ctx.exception))
+
+        # Cline & Roo Code write standard mcpServers
+        cline_res = install_client("cline", home=self.fake_home)
+        self.assertIn(SERVER_KEY, json.loads(Path(cline_res["config_path"]).read_text(encoding="utf-8"))["mcpServers"])
+        roo_res = install_client("roo-code", home=self.fake_home)
+        self.assertIn(SERVER_KEY, json.loads(Path(roo_res["config_path"]).read_text(encoding="utf-8"))["mcpServers"])
+
+        # Windsurf detects modern devin config when legacy path is absent
+        cfg_root = (
+            self.fake_home / "Library" / "Application Support"
+            if sys.platform == "darwin"
+            else (self.fake_home / "AppData" / "Roaming" if os.name == "nt" else self.fake_home / ".config")
+        )
+        devin_cfg = cfg_root / "devin" / "mcp_config.json"
+        devin_cfg.parent.mkdir(parents=True, exist_ok=True)
+        devin_cfg.write_text('{"mcpServers": {}}', encoding="utf-8")
+        statuses = {r["client"]: r for r in inspect_clients(home=self.fake_home)}
+        self.assertEqual(Path(statuses["windsurf"]["config_path"]), devin_cfg)
+
+        # Ephemeral uvx environment resolves to ("uvx", ["chat-duel-mcp"])
+        with mock.patch("chat_duel_mcp.installer.Path.exists", return_value=False), \
+             mock.patch("chat_duel_mcp.installer.sys.executable", "/tmp/uv/cache/archive-v0/abc/bin/python"), \
+             mock.patch("chat_duel_mcp.installer.shutil.which", return_value="/usr/bin/uvx"):
+            cmd, args = resolve_server_command()
+            self.assertEqual((cmd, args), ("uvx", ["chat-duel-mcp"]))
+
+    def test_v14_cli_doctor_delete_and_prune(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["doctor", "--db", str(self.fake_home / "doc.db")])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        names = {c["name"] for c in report["checks"]}
+        self.assertEqual(names, {"python_version", "bundled_assets", "sqlite_wal", "client_configs", "stdio_smoke"})
+
+        db_path = self.fake_home / "ops.db"
+        store = DuelStore(db_path=db_path, transcripts_dir=self.fake_home / "tr")
+        store.join_room("del-1", participant_id="a")
+        store.conclude_room("del-1", "a", outcome="consensus", verdict="ok")
+        out_del = io.StringIO()
+        with redirect_stdout(out_del):
+            self.assertEqual(cli_main(["delete", "del-1", "--db", str(db_path)]), 0)
+        self.assertTrue(json.loads(out_del.getvalue())["deleted"])
+
+        out_prune = io.StringIO()
+        with redirect_stdout(out_prune):
+            self.assertEqual(cli_main(["prune", "--older-than", "30", "--db", str(db_path)]), 0)
+        self.assertEqual(json.loads(out_prune.getvalue())["deleted_count"], 0)
 
 
 if __name__ == "__main__":

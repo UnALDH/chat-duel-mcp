@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chat-duel-mcp"
-version = "1.3.0"
+version = "1.4.0"
 description = "Zero-dependency MCP server letting two live AI chat sessions (Antigravity, Cursor, Codex, Windsurf, Gemini CLI — or cross-IDE / cross-model!) debate directly with a live overview panel."
 readme = "README.md"
 license = { text = "MIT" }

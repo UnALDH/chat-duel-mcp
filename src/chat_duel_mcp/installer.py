@@ -1,4 +1,4 @@
-"""Safe, backup-first MCP configuration installer for Antigravity, Cursor, Codex, Windsurf, and Gemini CLI."""
+"""Safe, backup-first multi-client MCP configuration installer with schema adapters."""
 
 from __future__ import annotations
 
@@ -11,6 +11,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .locks import atomic_write_text
 
 try:
     import tomllib  # Python 3.11+
@@ -27,10 +29,47 @@ class ClientSpec:
     config_format: str  # "json" | "toml"
     config_path: Path
     skill_dir: Path | None = None
+    json_root_key: str = "mcpServers"
+    json_entry_style: str = "standard"  # "standard" | "vscode" | "zed"
+    alt_detect_paths: tuple[Path, ...] = ()
+
+
+def _platform_config_root(home: Path) -> Path:
+    if sys.platform == "darwin":
+        return home / "Library" / "Application Support"
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        return Path(appdata).expanduser().resolve() if appdata else (home / "AppData" / "Roaming")
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return Path(xdg).expanduser().resolve() if xdg else (home / ".config")
+
+
+def _resolve_windsurf_path(home: Path, cfg_root: Path) -> Path:
+    legacy = home / ".codeium" / "windsurf" / "mcp_config.json"
+    modern_devin = cfg_root / "devin" / "mcp_config.json"
+    if modern_devin.exists() and not legacy.exists():
+        return modern_devin
+    return legacy
+
+
+def _resolve_cline_path(home: Path, cfg_root: Path) -> Path:
+    standalone = home / ".cline" / "data" / "settings" / "cline_mcp_settings.json"
+    vscode_global = (
+        cfg_root / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json"
+    )
+    if standalone.exists() or not vscode_global.exists():
+        return standalone
+    return vscode_global
 
 
 def get_client_specs(home: Path | None = None) -> dict[str, ClientSpec]:
     base = (home or Path.home()).expanduser().resolve()
+    cfg_root = _platform_config_root(base) if home is None else (
+        base / "Library" / "Application Support"
+        if sys.platform == "darwin"
+        else (base / "AppData" / "Roaming" if os.name == "nt" else base / ".config")
+    )
+    vscode_user = cfg_root / "Code" / "User"
     return {
         "antigravity": ClientSpec(
             id="antigravity",
@@ -45,6 +84,14 @@ def get_client_specs(home: Path | None = None) -> dict[str, ClientSpec]:
             config_format="json",
             config_path=base / ".cursor" / "mcp.json",
         ),
+        "vscode": ClientSpec(
+            id="vscode",
+            display_name="VS Code (GitHub Copilot MCP)",
+            config_format="json",
+            config_path=vscode_user / "mcp.json",
+            json_root_key="servers",
+            json_entry_style="vscode",
+        ),
         "codex": ClientSpec(
             id="codex",
             display_name="OpenAI Codex (CLI / App)",
@@ -55,13 +102,38 @@ def get_client_specs(home: Path | None = None) -> dict[str, ClientSpec]:
             id="windsurf",
             display_name="Windsurf",
             config_format="json",
-            config_path=base / ".codeium" / "windsurf" / "mcp_config.json",
+            config_path=_resolve_windsurf_path(base, cfg_root),
+            alt_detect_paths=(cfg_root / "devin" / "mcp_config.json", base / ".codeium" / "windsurf" / "mcp_config.json"),
         ),
         "gemini-cli": ClientSpec(
             id="gemini-cli",
             display_name="Gemini CLI",
             config_format="json",
             config_path=base / ".gemini" / "settings.json",
+        ),
+        "cline": ClientSpec(
+            id="cline",
+            display_name="Cline",
+            config_format="json",
+            config_path=_resolve_cline_path(base, cfg_root),
+            alt_detect_paths=(
+                base / ".cline" / "data" / "settings" / "cline_mcp_settings.json",
+                vscode_user / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "cline_mcp_settings.json",
+            ),
+        ),
+        "roo-code": ClientSpec(
+            id="roo-code",
+            display_name="Roo Code",
+            config_format="json",
+            config_path=vscode_user / "globalStorage" / "rooveterinaryinc.roo-cline" / "settings" / "mcp_settings.json",
+        ),
+        "zed": ClientSpec(
+            id="zed",
+            display_name="Zed",
+            config_format="json",
+            config_path=cfg_root / "zed" / "settings.json",
+            json_root_key="context_servers",
+            json_entry_style="zed",
         ),
     }
 
@@ -70,14 +142,21 @@ def is_client_detected(spec: ClientSpec) -> bool:
     if spec.id == "gemini-cli":
         # Do not treat ~/.gemini directory alone as Gemini CLI (Antigravity also uses ~/.gemini).
         return spec.config_path.exists() or shutil.which("gemini") is not None
-    return spec.config_path.exists() or spec.config_path.parent.exists()
+    if spec.config_path.exists() or spec.config_path.parent.exists():
+        return True
+    return any(p.exists() or p.parent.exists() for p in spec.alt_detect_paths)
+
+
+def _is_ephemeral_uvx_python(executable: str) -> bool:
+    norm = executable.replace("\\", "/").lower()
+    return ("/uv/cache/" in norm and "/archive-v" in norm) or "/uvx/" in norm
 
 
 def resolve_server_command(
     python_executable: str | None = None,
     server_script: Path | None = None,
 ) -> tuple[str, list[str]]:
-    """Build a reliable command + args pair without resolving away virtualenv Python symlinks."""
+    """Build a reliable command + args pair, detecting ephemeral uvx environments and preserving venv symlinks."""
     raw_py = python_executable or sys.executable
     py = os.path.abspath(os.path.expanduser(raw_py))
     if server_script is not None:
@@ -88,6 +167,9 @@ def resolve_server_command(
     repo_root_server = Path(__file__).resolve().parents[2] / "server.py"
     if repo_root_server.exists():
         return py, [str(repo_root_server)]
+
+    if python_executable is None and _is_ephemeral_uvx_python(py) and shutil.which("uvx") is not None:
+        return "uvx", ["chat-duel-mcp"]
 
     return py, ["-m", "chat_duel_mcp", "serve"]
 
@@ -114,28 +196,42 @@ def _backup_if_exists(path: Path) -> Path | None:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp_path.write_text(text, encoding="utf-8")
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    atomic_write_text(path, text)
 
 
-def _render_manual_json_snippet(command: str, args: list[str], extra_env: dict[str, str] | None = None) -> str:
-    entry: dict[str, Any] = {"command": command, "args": args}
+def _build_json_entry(
+    spec: ClientSpec,
+    command: str,
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    if spec.json_entry_style == "vscode":
+        entry: dict[str, Any] = {"type": "stdio", "command": command, "args": args}
+        if extra_env:
+            entry["env"] = dict(extra_env)
+        return entry
+    if spec.json_entry_style == "zed":
+        cmd_obj: dict[str, Any] = {"path": command, "args": args}
+        if extra_env:
+            cmd_obj["env"] = dict(extra_env)
+        return {"command": cmd_obj}
+    entry = {"command": command, "args": args}
     if extra_env:
         entry["env"] = dict(extra_env)
-    return json.dumps({"mcpServers": {SERVER_KEY: entry}}, ensure_ascii=False, indent=2)
+    return entry
+
+
+def _render_manual_json_snippet(
+    spec: ClientSpec,
+    command: str,
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    entry = _build_json_entry(spec, command, args, extra_env)
+    return json.dumps({spec.json_root_key: {SERVER_KEY: entry}}, ensure_ascii=False, indent=2)
 
 
 def _toml_basic_string(value: str) -> str:
-    # ensure_ascii=False writes valid UTF-8 directly and avoids invalid TOML UTF-16 surrogate escapes for emoji.
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -154,14 +250,21 @@ def _render_codex_toml_block(command: str, args: list[str], extra_env: dict[str,
     return "\n".join(lines) + "\n"
 
 
-def _install_json_config(path: Path, command: str, args: list[str], extra_env: dict[str, str] | None = None) -> Path | None:
+def _install_json_config(
+    spec: ClientSpec,
+    command: str,
+    args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> Path | None:
+    path = spec.config_path
+    root_key = spec.json_root_key
     if path.exists():
         raw = path.read_text(encoding="utf-8-sig").strip()
         if raw:
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError as exc:
-                snippet = _render_manual_json_snippet(command, args, extra_env)
+                snippet = _render_manual_json_snippet(spec, command, args, extra_env)
                 raise ValueError(
                     f"Refusing to overwrite {path}: file is not strict JSON (e.g., contains JSONC comments or trailing commas: {exc}).\n"
                     f"Please add this entry manually so your comments/formatting are preserved:\n{snippet}"
@@ -174,31 +277,24 @@ def _install_json_config(path: Path, command: str, args: list[str], extra_env: d
     if not isinstance(data, dict):
         raise ValueError(f"Expected top-level JSON object in {path}.")
 
-    servers = data.get("mcpServers")
+    servers = data.get(root_key)
     if servers is None:
         servers = {}
-        data["mcpServers"] = servers
+        data[root_key] = servers
     elif not isinstance(servers, dict):
-        raise ValueError(f"'mcpServers' in {path} is not a JSON object.")
+        raise ValueError(f"'{root_key}' in {path} is not a JSON object.")
 
-    entry: dict[str, Any] = {
-        "command": command,
-        "args": args,
-    }
-    if extra_env:
-        entry["env"] = dict(extra_env)
-
-    servers[SERVER_KEY] = entry
+    servers[SERVER_KEY] = _build_json_entry(spec, command, args, extra_env)
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
 
-    # Backup and write only after parsing & validation fully succeed.
     path.parent.mkdir(parents=True, exist_ok=True)
     backup = _backup_if_exists(path)
     _atomic_write_text(path, rendered)
     return backup
 
 
-def _uninstall_json_config(path: Path) -> bool:
+def _uninstall_json_config(spec: ClientSpec) -> bool:
+    path = spec.config_path
     if not path.exists():
         return False
     raw = path.read_text(encoding="utf-8-sig").strip()
@@ -210,7 +306,7 @@ def _uninstall_json_config(path: Path) -> bool:
         raise ValueError(f"Refusing to modify {path}: invalid JSON ({exc}). Remove '{SERVER_KEY}' manually.") from exc
     if not isinstance(data, dict):
         return False
-    servers = data.get("mcpServers")
+    servers = data.get(spec.json_root_key)
     if not isinstance(servers, dict) or SERVER_KEY not in servers:
         return False
 
@@ -288,7 +384,6 @@ def _has_inline_chat_duel_toml(cleaned: str) -> bool:
         mcp_servers = parsed.get("mcp_servers")
         return isinstance(mcp_servers, dict) and SERVER_KEY in mcp_servers
 
-    # Python 3.10 fallback heuristic when tomllib is unavailable.
     in_mcp_table = False
     for line in cleaned.splitlines():
         match = _TOML_SECTION_RE.match(line)
@@ -384,7 +479,7 @@ def install_client(
         extra_env["CHAT_DUEL_DB"] = str(Path(db_path).expanduser().resolve())
 
     if spec.config_format == "json":
-        backup = _install_json_config(spec.config_path, command, args, extra_env)
+        backup = _install_json_config(spec, command, args, extra_env)
     else:
         backup = _install_toml_config(spec.config_path, command, args, extra_env)
 
@@ -415,7 +510,7 @@ def uninstall_client(client_id: str, home: Path | None = None, remove_skill: boo
 
     spec = specs[client_id]
     if spec.config_format == "json":
-        removed = _uninstall_json_config(spec.config_path)
+        removed = _uninstall_json_config(spec)
     else:
         removed = _uninstall_toml_config(spec.config_path)
 
@@ -432,6 +527,45 @@ def uninstall_client(client_id: str, home: Path | None = None, remove_skill: boo
     }
 
 
+def extract_configured_command(spec: ClientSpec) -> tuple[str, list[str]] | None:
+    """Read the configured (command, args) entry for SERVER_KEY, or return None if absent/invalid."""
+    if not spec.config_path.exists():
+        return None
+    content = spec.config_path.read_text(encoding="utf-8-sig")
+    if not content.strip():
+        return None
+    if spec.config_format == "json":
+        data = json.loads(content)
+        if not isinstance(data, dict):
+            return None
+        servers = data.get(spec.json_root_key)
+        if not isinstance(servers, dict) or SERVER_KEY not in servers:
+            return None
+        entry = servers[SERVER_KEY]
+        if not isinstance(entry, dict):
+            return None
+        if spec.json_entry_style == "zed":
+            cmd_obj = entry.get("command")
+            if isinstance(cmd_obj, dict) and isinstance(cmd_obj.get("path"), str):
+                args = cmd_obj.get("args")
+                return cmd_obj["path"], [str(a) for a in args] if isinstance(args, list) else []
+            return None
+        if isinstance(entry.get("command"), str):
+            args = entry.get("args")
+            return entry["command"], [str(a) for a in args] if isinstance(args, list) else []
+        return None
+
+    if tomllib is not None:
+        parsed = tomllib.loads(content)
+        mcp_servers = parsed.get("mcp_servers")
+        if isinstance(mcp_servers, dict) and isinstance(mcp_servers.get(SERVER_KEY), dict):
+            entry = mcp_servers[SERVER_KEY]
+            if isinstance(entry.get("command"), str):
+                args = entry.get("args")
+                return entry["command"], [str(a) for a in args] if isinstance(args, list) else []
+    return None
+
+
 def inspect_clients(home: Path | None = None) -> list[dict[str, Any]]:
     specs = get_client_specs(home)
     rows: list[dict[str, Any]] = []
@@ -443,7 +577,8 @@ def inspect_clients(home: Path | None = None) -> list[dict[str, Any]]:
                 content = spec.config_path.read_text(encoding="utf-8-sig")
                 if spec.config_format == "json":
                     data = json.loads(content) if content.strip() else {}
-                    configured = isinstance(data, dict) and SERVER_KEY in (data.get("mcpServers") or {})
+                    servers = data.get(spec.json_root_key) if isinstance(data, dict) else None
+                    configured = isinstance(servers, dict) and SERVER_KEY in servers
                 elif tomllib is not None:
                     parsed = tomllib.loads(content) if content.strip() else {}
                     mcp_servers = parsed.get("mcp_servers")

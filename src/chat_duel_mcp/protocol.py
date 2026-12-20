@@ -135,7 +135,7 @@ class StdioMCPServer:
 
     def _handle_cancelled_notification(self, params: dict[str, Any]) -> None:
         target_id = params.get("requestId")
-        if target_id is None:
+        if not isinstance(target_id, (str, int)) or isinstance(target_id, bool):
             return
         # Only track cancellation for currently active requests to avoid leaking late cancel IDs.
         with self._state_lock:
@@ -151,6 +151,9 @@ class StdioMCPServer:
         fast_pool: ThreadPoolExecutor,
         wait_pool: ThreadPoolExecutor,
     ) -> None:
+        if not isinstance(req_id, (str, int)) or isinstance(req_id, bool):
+            self._write_message(self._error_response(None, -32600, "Invalid Request: id must be a string or integer."))
+            return
         validation_error = self._validate_tool_call_params(params)
         if validation_error is not None:
             self._write_message(self._error_response(req_id, -32602, validation_error))

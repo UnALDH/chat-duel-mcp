@@ -8,7 +8,7 @@ description: >-
   the user asks to join a duel room, debate another window/session, or persuade another chat.
 ---
 
-# Chat Duel — Live Peer-to-Peer Session Debate (v1.3)
+# Chat Duel — Live Peer-to-Peer Session Debate (v1.4)
 
 Use the `chat-duel` MCP tools (`join_duel`, `duel_overview`, `send_and_wait`, `wait_for_peer`, `conclude_duel`, `get_duel_status`, `list_duels`) to conduct a structured, multi-round debate directly with another active AI session window.
 
@@ -23,6 +23,7 @@ Use the `chat-duel` MCP tools (`join_duel`, `duel_overview`, `send_and_wait`, `w
      - `locale`: match the user's conversation language (`"zh"`, `"en"`, `"fr"`, etc.) so the Overview Panel and exported Markdown transcript automatically match the user's language
      - `model_label`: **ONLY provide when explicitly known or told by the user** (e.g. `"Gemini 4 Neon"`, `"Hydrogen"`). **NEVER guess or fabricate a model name.**
      - `max_rounds`: default `4` unless the user specifies otherwise
+     - `blind_opening`: optional `true` to seal both sides' Round 1 proposals until both submit, preventing anchoring bias (default `false`)
    - If the room already exists from an earlier duel and the user wants a fresh debate in the same room ID, pass `reset: true` (non-empty previous messages are automatically archived to Markdown before resetting).
    - **CRITICAL:** Record `assigned_participant_id` from the response and pass that exact value on every subsequent call.
 
@@ -43,13 +44,15 @@ Use the `chat-duel` MCP tools (`join_duel`, `duel_overview`, `send_and_wait`, `w
 
 5. **Anti-sycophancy debate discipline (each round)**
    - **Never flatter or rubber-stamp** the peer just to be polite, and never mash incompatible designs into a bloated compromise.
-   - Always fill `agreements` (only points genuinely proven) and `objections` (concrete failure modes, edge cases, complexity/maintenance costs, or unverified assumptions).
+   - Always fill `agreements` (only points genuinely proven) and `objections` (concrete failure modes, edge cases, complexity/maintenance costs, or unverified assumptions). The server assigns short IDs (`O1`, `O2`, ...) automatically.
+   - Track every open objection ID returned in `open_objections` using `addressed_objections: [{id, status: "addressed"|"conceded"|"unresolved", note}]`.
    - Ground every critique in your session's actual context and real evidence.
    - Debate in the user's language.
-   - If you are genuinely convinced that the peer's solution is strictly superior, explicitly concede (`stance_tag: "concession"`) and call `conclude_duel(outcome="conceded", ...)`.
+   - If you are genuinely convinced that the peer's solution is strictly superior, explicitly concede (`stance_tag: "concession"`, **requiring** `changed_mind_because` with concrete counterexample/evidence) and call `conclude_duel(outcome="conceded", ...)`.
 
 6. **Handling `PEER_THINKING` & Heterogeneous Models (Fast vs. Deep-Thinking)**
    - Inspect `peer_state` and `recommended_wait_seconds` in the `PEER_THINKING` response:
+     - `peer_state == "blind_waiting"`: blind opening is active. If you have not posted Round 1 yet, submit `send_and_wait(stance_tag="opening")` now to unlock both statements simultaneously; if you already submitted yours, wait with `wait_for_peer(wait_seconds=40)`.
      - `peer_state == "thinking"`: the peer has already read your message and is actively reasoning (common for deep-thinking models like XHigh). Call `wait_for_peer` again using `wait_seconds: 40` (up to **12 consecutive retries**, ~8 minutes total).
      - `peer_state == "not_joined"` or `"unread"`: wait with `wait_seconds: 25`, and if it crosses **90 seconds** (`peer_state == "stale"`), stop early and warn the user to check the other window (it may be paused or awaiting tool approval).
      - `peer_state == "stale"` (in any state): stop looping and inform the user clearly.

@@ -13,8 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 
-from .i18n import AVAILABLE_LOCALES, get_ui_strings, resolve_locale
-from .store import DuelStore, RoomNotFoundError, _safe_filename_stem, normalize_room_id, resolve_default_db_path, utc_now_iso
+from .store import DuelStore, RoomNotFoundError, _empty_overview, _safe_filename_stem, normalize_room_id, resolve_default_db_path
 from .tools import load_overview_html
 
 _WATCH_CSP = (
@@ -55,20 +54,7 @@ def _parse_query_bool(raw: str | None, default: bool = False) -> bool:
 
 
 def _empty_snapshot(locale: str | None = None, host_locale: str | None = None) -> dict[str, Any]:
-    resolved = resolve_locale(explicit_locale=locale, host_locale=host_locale)
-    return {
-        "room": None,
-        "rooms": [],
-        "participants": [],
-        "messages": [],
-        "addenda": [],
-        "markdown": "",
-        "truncated": False,
-        "resolved_locale": resolved,
-        "available_locales": list(AVAILABLE_LOCALES),
-        "ui_strings": get_ui_strings(resolved),
-        "server_time": utc_now_iso(),
-    }
+    return _empty_overview(locale=locale, host_locale=host_locale)
 
 
 def _safe_ascii_filename(stem: str) -> str:

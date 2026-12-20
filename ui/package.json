@@ -1,11 +1,12 @@
 {
   "name": "chat-duel-overview-ui",
   "private": true,
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Build-only frontend workspace that compiles the single-file overview.html MCP App + Watch UI.",
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node test/markdown.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0"

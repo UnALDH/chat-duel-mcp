@@ -1,21 +1,57 @@
 /**
  * Zero-innerHTML safe lightweight Markdown renderer built strictly with DOM nodes.
  * Supports fenced code blocks, GFM tables, horizontal rules, headings, blockquotes,
- * lists, nested inline bold/italic/strikethrough/code, and safe http(s) links.
- * All untrusted text goes through textContent only.
+ * lists, nested inline bold/italic/strikethrough/single-or-multi-backtick code,
+ * and safe http(s) links. All untrusted text goes through textContent only.
  */
 
 export type LinkHandler = (url: string) => void;
 
 const MAX_INLINE_DEPTH = 6;
 
+function countRun(text: string, idx: number, ch: string): number {
+  let end = idx;
+  while (end < text.length && text[end] === ch) end += 1;
+  return end - idx;
+}
+
+/**
+ * Find closing backtick fence matching the exact length opened at `start`.
+ * Returns { content, endIndex } or null if unclosed.
+ */
+function matchInlineCode(text: string, start: number): { content: string; endIndex: number } | null {
+  const tickLen = countRun(text, start, "`");
+  if (tickLen === 0) return null;
+  let idx = start + tickLen;
+  while (idx < text.length) {
+    if (text[idx] === "`") {
+      const runLen = countRun(text, idx, "`");
+      if (runLen === tickLen) {
+        let content = text.slice(start + tickLen, idx);
+        if (content.length >= 2 && content.startsWith(" ") && content.endsWith(" ") && content.trim().length > 0) {
+          content = content.slice(1, -1);
+        }
+        return { content, endIndex: idx + tickLen };
+      }
+      idx += runLen;
+      continue;
+    }
+    idx += 1;
+  }
+  return null;
+}
+
 function findClosing(text: string, marker: string, start: number): number {
   let idx = start;
   while (idx < text.length) {
     if (text[idx] === "`") {
-      const endCode = text.indexOf("`", idx + 1);
-      if (endCode === -1) return -1;
-      idx = endCode + 1;
+      const codeSpan = matchInlineCode(text, idx);
+      if (codeSpan !== null) {
+        idx = codeSpan.endIndex;
+        continue;
+      }
+      // Unclosed backtick(s): treat as literal text so outer emphasis stays intact.
+      idx += countRun(text, idx, "`");
       continue;
     }
     if (text[idx] === "\\" && idx + 1 < text.length) {
@@ -69,17 +105,21 @@ function appendInline(parent: HTMLElement, text: string, onLink?: LinkHandler, d
       continue;
     }
 
-    // Inline code (verbatim, no recursion)
+    // Inline code (supports single or multi-backtick spans; unclosed ticks fall through as literal text)
     if (ch === "`") {
-      const end = text.indexOf("`", i + 1);
-      if (end > i + 1) {
+      const codeSpan = matchInlineCode(text, i);
+      if (codeSpan !== null) {
         flush();
         const code = document.createElement("code");
-        code.textContent = text.slice(i + 1, end);
+        code.textContent = codeSpan.content;
         parent.appendChild(code);
-        i = end + 1;
+        i = codeSpan.endIndex;
         continue;
       }
+      const runLen = countRun(text, i, "`");
+      buf += text.slice(i, i + runLen);
+      i += runLen;
+      continue;
     }
 
     // Safe http(s) link: [label](https://...)
@@ -161,32 +201,69 @@ function isHorizontalRule(line: string): boolean {
   return /^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(line);
 }
 
-function splitTableRow(line: string): string[] {
+function hasUnescapedTrailingPipe(s: string): boolean {
+  if (!s.endsWith("|")) return false;
+  let backslashes = 0;
+  for (let idx = s.length - 2; idx >= 0 && s[idx] === "\\"; idx -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 0;
+}
+
+export function splitTableRow(line: string): string[] {
   let trimmed = line.trim();
   if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+  if (hasUnescapedTrailingPipe(trimmed)) trimmed = trimmed.slice(0, -1);
 
   const cells: string[] = [];
   let cur = "";
-  let inCode = false;
-  for (let i = 0; i < trimmed.length; i += 1) {
+  let i = 0;
+  while (i < trimmed.length) {
     const ch = trimmed[i];
-    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
-      cur += "|";
+
+    // Respect multi-backtick code spans inside table cells verbatim.
+    if (ch === "`") {
+      const codeSpan = matchInlineCode(trimmed, i);
+      if (codeSpan !== null) {
+        cur += trimmed.slice(i, codeSpan.endIndex);
+        i = codeSpan.endIndex;
+        continue;
+      }
+      const runLen = countRun(trimmed, i, "`");
+      cur += trimmed.slice(i, i + runLen);
+      i += runLen;
+      continue;
+    }
+
+    // Properly handle \\| (escaped backslash + delimiter) vs \| (escaped literal pipe).
+    if (ch === "\\") {
+      const bsCount = countRun(trimmed, i, "\\");
+      if (trimmed[i + bsCount] === "|") {
+        cur += "\\".repeat(Math.floor(bsCount / 2));
+        if (bsCount % 2 === 1) {
+          cur += "|";
+          i += bsCount + 1;
+          continue;
+        }
+        cells.push(cur.trim());
+        cur = "";
+        i += bsCount + 1;
+        continue;
+      }
+      cur += trimmed.slice(i, i + bsCount);
+      i += bsCount;
+      continue;
+    }
+
+    if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
       i += 1;
       continue;
     }
-    if (ch === "`") {
-      inCode = !inCode;
-      cur += ch;
-      continue;
-    }
-    if (ch === "|" && !inCode) {
-      cells.push(cur.trim());
-      cur = "";
-      continue;
-    }
+
     cur += ch;
+    i += 1;
   }
   cells.push(cur.trim());
   return cells;

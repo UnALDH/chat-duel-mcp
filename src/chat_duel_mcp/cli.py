@@ -1,4 +1,4 @@
-"""Command-line interface for chat-duel-mcp (serve, install, uninstall, status, rooms, transcript, watch)."""
+"""Command-line interface for chat-duel-mcp (serve, install, uninstall, status, doctor, rooms, delete, prune, transcript, watch)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .doctor import run_doctor
 from .installer import get_client_specs, inspect_clients, install_client, uninstall_client
 from .protocol import StdioMCPServer
 from .store import DuelStore, resolve_default_db_path, resolve_default_transcripts_dir
@@ -63,10 +64,25 @@ def _build_parser() -> argparse.ArgumentParser:
     # status
     sub.add_parser("status", parents=[common], help="Show client configuration status and database path.")
 
+    # doctor
+    sub.add_parser("doctor", parents=[common], help="Run self-diagnostics (Python, assets, SQLite WAL, configs, stdio smoke).")
+
     # rooms
     p_rooms = sub.add_parser("rooms", parents=[common], help="List recent duel rooms.")
     p_rooms.add_argument("--limit", type=int, default=20)
     p_rooms.add_argument("--status", choices=["open", "active", "concluded"], default=None)
+
+    # delete
+    p_del = sub.add_parser("delete", parents=[common], help="Delete a single duel room from the local database.")
+    p_del.add_argument("room_id", help="Room ID to delete.")
+    p_del.add_argument("--delete-transcript", action="store_true", help="Also delete the exported Markdown transcript inside transcripts_dir.")
+
+    # prune
+    p_prune = sub.add_parser("prune", parents=[common], help="Delete old concluded rooms from the local database.")
+    p_prune.add_argument("--older-than", type=int, default=30, help="Delete concluded rooms older than N days (default: 30).")
+    p_prune.add_argument("--include-active", action="store_true", help="Include open/active rooms older than the cutoff.")
+    p_prune.add_argument("--delete-transcripts", action="store_true", help="Also delete owned Markdown transcripts.")
+    p_prune.add_argument("--vacuum", action="store_true", help="Run SQLite VACUUM after pruning.")
 
     # transcript
     p_tr = sub.add_parser("transcript", parents=[common], help="Export and print the Markdown transcript for a room.")
@@ -137,13 +153,47 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
 
+        if cmd == "doctor":
+            report = run_doctor(db_path=db_arg)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["ok"] else 1
+
         if cmd == "rooms":
             db_path = resolve_default_db_path(db_arg)
             if not db_path.exists():
                 print("[]")
                 return 0
-            store = DuelStore(db_path=db_path)
+            store = DuelStore(db_path=db_path, readonly=True)
             print(json.dumps(store.list_rooms(limit=args.limit, status_filter=args.status), ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd == "delete":
+            db_path = resolve_default_db_path(db_arg)
+            if not db_path.exists():
+                print(f"Error: database not found at {db_path}.", file=sys.stderr)
+                return 1
+            store = DuelStore(db_path=db_path)
+            print(json.dumps(store.delete_room(args.room_id, delete_transcript=args.delete_transcript), ensure_ascii=False, indent=2))
+            return 0
+
+        if cmd == "prune":
+            db_path = resolve_default_db_path(db_arg)
+            if not db_path.exists():
+                print(json.dumps({"deleted_rooms": [], "deleted_count": 0, "transcripts_deleted": 0, "vacuumed": False}, ensure_ascii=False, indent=2))
+                return 0
+            store = DuelStore(db_path=db_path)
+            print(
+                json.dumps(
+                    store.prune_rooms(
+                        older_than_days=args.older_than,
+                        include_active=args.include_active,
+                        delete_transcripts=args.delete_transcripts,
+                        vacuum=args.vacuum,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
 
         if cmd == "transcript":
