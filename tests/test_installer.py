@@ -226,7 +226,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
         devin_cfg.parent.mkdir(parents=True, exist_ok=True)
         devin_cfg.write_text('{"mcpServers": {}}', encoding="utf-8")
         statuses = {r["client"]: r for r in inspect_clients(home=self.fake_home)}
-        self.assertEqual(Path(statuses["windsurf"]["config_path"]), devin_cfg)
+        self.assertEqual(Path(statuses["windsurf"]["config_path"]).resolve(), devin_cfg.resolve())
 
         # Ephemeral uvx environment resolves to ("uvx", ["chat-duel-mcp"])
         with mock.patch("chat_duel_mcp.installer.Path.exists", return_value=False), \
