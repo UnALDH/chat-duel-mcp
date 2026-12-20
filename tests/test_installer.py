@@ -56,7 +56,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = data["project"]
         self.assertEqual(project["version"], __version__)
-        self.assertEqual(project["version"], "1.2.0")
+        self.assertEqual(project["version"], "1.3.0")
         self.assertIsInstance(project["keywords"], list)
         self.assertIsInstance(project["classifiers"], list)
         self.assertEqual(project["dependencies"], [])
@@ -175,7 +175,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
             rc = cli_main(["status", "--db", str(missing_db)])
         self.assertEqual(rc, 0)
         self.assertFalse(missing_db.exists())
-        self.assertEqual(json.loads(buf.getvalue())["version"], "1.2.0")
+        self.assertEqual(json.loads(buf.getvalue())["version"], "1.3.0")
 
         # Create a room and test `transcript --lang fr`
         db_path = self.fake_home / "duels.db"

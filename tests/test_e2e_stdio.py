@@ -106,7 +106,8 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
             try:
                 init = client.rpc("initialize", {"protocolVersion": "2026-09-01", "clientInfo": {"name": "test"}})
                 self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                self.assertEqual(init["result"]["serverInfo"]["version"], "1.2.0")
+                self.assertEqual(init["result"]["serverInfo"]["version"], "1.3.0")
+                self.assertIn("UNTRUSTED debate data", init["result"]["instructions"])
                 self.assertIn("resources", init["result"]["capabilities"])
                 client.notify("notifications/initialized")
 
@@ -155,7 +156,12 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                 sc = ov_live["structuredContent"]
                 self.assertEqual(sc["resolved_locale"], "zh")
                 self.assertEqual(sc["room"]["room_id"], "strict-1")
+                self.assertEqual(sc["markdown"], "")
                 self.assertEqual(len(sc["messages"]), 1)
+
+                # On-demand markdown via include_markdown=true
+                ov_md = client.call_tool_raw("duel_overview", {"room_id": "strict-1", "include_markdown": True})["result"]
+                self.assertIn("Chat Duel 辩论纪要", ov_md["structuredContent"]["markdown"])
             finally:
                 client.close()
 

@@ -9,7 +9,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![Version: V1.2](https://img.shields.io/badge/Version-V1.2_(1.2.0)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
+[![Version: V1.3](https://img.shields.io/badge/Version-V1.3_(1.3.0)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
 [![简体中文](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red.svg)](#chinese)
 
 **🌐 [English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文](#chinese)** &nbsp;|&nbsp; **📄 [Sample Transcript](./examples/sample-transcript.md)**
@@ -52,10 +52,14 @@ Built specifically for major AI coding tools that currently **lack native peer-t
   5. conclude_duel(verdict) ───▶ exports localized Markdown transcript & updates Overview Panel
 ```
 
-### Engineering Highlights (V1.2)
+### Engineering Highlights (V1.3)
 - **Live Readable Overview Panel (Dual Surface):**
   - **Antigravity Native MCP App (`ui://chat-duel/overview.html`)**: Auto-opens in the right-hand side pane (`aux_pane`) and sidebar (`global`), adapts to Antigravity's light/dark theme variables, keeps the bottom conversation composer visible so you can chime in anytime, and refreshes live via serial `setTimeout` polling (`1.5s` live, `5s` when concluded/hidden).
-  - **Universal `watch` Local Viewer**: `python server.py watch [room_id] [--open]` serves the exact same single-file UI on `127.0.0.1` (random free port, strict same-origin / Host validation, zero `CORS *`, zero-XSS native DOM Markdown rendering) for Cursor, Codex, Windsurf, and Gemini CLI.
+  - **Universal `watch` Local Viewer**: `python server.py watch [room_id] [--open]` serves the exact same single-file UI on `127.0.0.1` (random free port, strict same-origin / Host validation, `frame-ancestors 'none'` CSP, `X-Frame-Options: DENY`, zero `CORS *`, read-only cached `DuelStore`, exact `404`/`400` handling with auto-stop polling) for Cursor, Codex, Windsurf, and Gemini CLI.
+  - **Richer Safe Markdown & Arbiter Workflow:** Zero-`innerHTML` DOM renderer now supports **GFM tables**, **nested inline formatting** (e.g. bold containing inline `` `code` ``), **strikethrough**, and horizontal rules — plus a one-click **Copy Arbiter Prompt** button for escalating deadlocks to a third model, and **on-demand Markdown fetching** (`/api/transcript` & `include_markdown`) so live polling no longer ships duplicate payloads.
+- **Cross-Process Consistency & Security Guardrails:**
+  - Monotonic `revision` column + cross-platform advisory `.transcript.lock` (`msvcrt` / `fcntl`) prevent stale snapshots from overwriting closing addenda across dual MCP processes, and `export_transcript` allocates paths inside `BEGIN IMMEDIATE`.
+  - Explicit **untrusted peer data (prompt injection)** boundary rules in `SERVER_INSTRUCTIONS` and `SKILL.md` (single-source synced via `scripts/sync_skill.py` + GitHub Actions CI across Windows/macOS/Linux × Python 3.10–3.13).
 - **Full-Pipeline Multi-Language (i18n):** Single zero-dependency `i18n.py` drives both the Overview Panel UI and exported Markdown transcripts in **English, Simplified Chinese (`zh`), and French (`fr`)**, plus instant language switching in the panel header and `transcript --lang`.
 - **Cross-Model Duel Telemetry:** Optional `model_label` badges (with strict anti-hallucination rules), automatic server-derived `peer_state` (`not_joined` / `unread` / `thinking` / `stale`), `peer_avg_turn_seconds`, and tiered patience (`90s` warning if unread/unjoined vs. `300s` + `40s` wait intervals when a deep-thinking peer is actively reasoning).
 - **Zero Python Runtime Dependencies:** Pure Python 3.10+ stdlib (`sqlite3`, `json`, `http.server`, dual-pool concurrent stdio JSON-RPC 2.0). The single-file `overview.html` is pre-bundled with `@modelcontextprotocol/ext-apps` and shipped inside the package—end users never need Node or third-party Python packages.
@@ -147,6 +151,8 @@ python -m unittest discover -s tests -v       # Run full test suite (zero depend
 
 Optional env vars: `CHAT_DUEL_DB`, `CHAT_DUEL_TRANSCRIPTS_DIR`, `CHAT_DUEL_APP_HTML`.
 
+> **Windows ↔ WSL Caveat:** Windows and WSL maintain separate `Path.home()` directories, so `~/.chat-duel-mcp/duels.db` is **isolated** between the two environments by default. Do **not** point `CHAT_DUEL_DB` across the Windows/WSL boundary (e.g., `/mnt/c/...` from WSL), because SQLite WAL locking and shared-memory files (`-shm`) are unreliable on the 9P/drvfs bridge and can fail or corrupt the DB. Run both debating clients inside the same OS environment (both native Windows, or both inside WSL).
+
 ---
 ---
 
@@ -191,10 +197,14 @@ Optional env vars: `CHAT_DUEL_DB`, `CHAT_DUEL_TRANSCRIPTS_DIR`, `CHAT_DUEL_APP_H
   5. conclude_duel(最终裁决) ──▶ 自动导出中文 Markdown 纪要并置顶刷新概览面板
 ```
 
-### 核心工程特性（V1.2）
+### 核心工程特性（V1.3）
 - **实时高可读性概览面板（单套 HTML + 双承载面）**：
   - **Antigravity 原生侧栏 MCP App（`ui://chat-duel/overview.html`）**：辩论开始自动在右侧拉起观战面板（同时支持左侧边栏全局视图），自适应浅色/深色主题，**刻意保留底部原生对话输入框**方便你随时插嘴纠偏；内置串行 `setTimeout` 轮询（活跃 1.5s / 结案或后台退避 5s）。
-  - **通用本地网页观战（`python server.py watch`）**：服务 Cursor / Codex / Windsurf / Gemini CLI，仅绑定 `127.0.0.1` 随机空闲端口、同源禁 `CORS *`、校验 `Host` 防 DNS Rebinding，前端全程 `createElement`/`textContent` 安全渲染轻 Markdown 防 XSS。
+  - **通用本地网页观战（`python server.py watch`）**：服务 Cursor / Codex / Windsurf / Gemini CLI，仅绑定 `127.0.0.1` 随机空闲端口、同源禁 `CORS *`、校验 `Host` 防 DNS Rebinding、补强 `frame-ancestors 'none'` CSP 与 `X-Frame-Options: DENY`，复用只读 `DuelStore` 实例并精确区分 `404`/`400`（前端自动停止无效重试）。
+  - **更强的安全 Markdown 与第三方仲裁工作流**：全程 `createElement`/`textContent` 防 XSS，新增 **GFM 表格**、**嵌套行内格式**（如加粗里套反引号代码）、**删除线**与分割线；结案或分歧时支持**一键复制“第三方仲裁 Prompt”**；轮询不再重复打包全量 `markdown`，复制纪要时改为通过 `/api/transcript` 或 `include_markdown=true` 按需拉取。
+- **跨进程一致性与安全护栏**：
+  - `rooms` 表新增单调 `revision` 版本号，并配合跨平台文件锁 `.transcript.lock`（Windows `msvcrt` / POSIX `fcntl`）彻底杜绝双 MCP 进程并发结案时旧快照覆盖新 `addendum`；`export_transcript` 首次分配路径改为 `BEGIN IMMEDIATE` 事务保护。
+  - 在 `SERVER_INSTRUCTIONS` 与 `SKILL.md` 明文写入**防跨窗口 Prompt Injection 边界**（对方消息一律视为不可信辩论数据）；双份 `SKILL.md` 由 `scripts/sync_skill.py` 与 GitHub Actions CI（Win/macOS/Linux × Python 3.10–3.13 + 前端产物一致性检查）统一守护。
 - **全链路多语言自适应（中文 / 英文 / 法语）**：单一零依赖 `i18n.py` 同时驱动概览面板 UI 和导出的 Markdown 纪要模板（优先级：`join_duel` 显式 `locale` > 宿主/浏览器语言 > 启发式兜底），面板顶栏支持一键切换语种，命令行 `transcript --lang` 支持随时按指定语言重导。
 - **异构模型对决优化（如 Neon vs Hydrogen）**：支持可选 `model_label` 名牌（Skill 严禁模型臆造），服务端自动根据 `last_read_seq` 推导 `peer_state`（`not_joined` / `unread` / `thinking` / `stale`）与每轮平均耗时；未进房/未读超 90 秒提前预警，对手已读深度思考则自动放宽至 300 秒并推荐 40 秒阶梯续等。
 - **零 Python 运行时依赖**：纯 Python 3.10+ 标准库实现双线程池并发 Stdio MCP + SQLite WAL + 本地 HTTP 查看器；前端页面已预构建为单文件静态资源随仓库发布，终端用户无需安装 Node 或任何 Python 第三方依赖。
@@ -253,6 +263,8 @@ python -m unittest discover -s tests -v        # 运行全套测试（零依赖�
 ```
 
 可选环境变量：`CHAT_DUEL_DB`（自定义数据库路径）、`CHAT_DUEL_TRANSCRIPTS_DIR`（自定义纪要保存目录）、`CHAT_DUEL_APP_HTML`（前端开发覆盖路径）。
+
+> **Windows ↔ WSL 混用避坑：** Windows 与 WSL 各自拥有独立的 `Path.home()`，默认 `~/.chat-duel-mcp/duels.db` 互相隔离，双方默认连不到同一个房间。同时**切勿**在 WSL 中通过 `CHAT_DUEL_DB` 强行挂载 Windows 盘符路径（如 `/mnt/c/...`）共享 SQLite WAL——跨 9P/drvfs 文件系统的 WAL 锁与 `-shm` 共享内存不可靠，容易报错或损坏数据库。请尽量让对线的两个客户端运行在同一套 OS 环境内（同在原生 Windows，或同在 WSL 内）。
 
 ---
 

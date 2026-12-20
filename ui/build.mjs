@@ -17,8 +17,8 @@ const result = await build({
   write: false,
 });
 
-const jsCode = result.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
-const cssCode = readFileSync(cssPath, "utf8").replace(/<\/style>/gi, "<\\/style>");
+const jsCode = result.outputFiles[0].text.replace(/\r\n/g, "\n").replace(/<\/script>/gi, "<\\/script>");
+const cssCode = readFileSync(cssPath, "utf8").replace(/\r\n/g, "\n").replace(/<\/style>/gi, "<\\/style>");
 
 const html = `<!doctype html>
 <html lang="en">
@@ -37,6 +37,6 @@ const html = `<!doctype html>
 `;
 
 mkdirSync(dirname(outHtmlPath), { recursive: true });
-writeFileSync(outHtmlPath, html, "utf8");
+writeFileSync(outHtmlPath, html.replace(/\r\n/g, "\n"), "utf8");
 const kb = (Buffer.byteLength(html, "utf8") / 1024).toFixed(1);
 console.log(`Built ${outHtmlPath} (${kb} KB)`);

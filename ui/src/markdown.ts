@@ -1,62 +1,224 @@
 /**
  * Zero-innerHTML safe lightweight Markdown renderer built strictly with DOM nodes.
- * Supports fenced code blocks, headings, blockquotes, lists, bold, italic, inline code,
- * and safe http(s) links. All untrusted text goes through textContent only.
+ * Supports fenced code blocks, GFM tables, horizontal rules, headings, blockquotes,
+ * lists, nested inline bold/italic/strikethrough/code, and safe http(s) links.
+ * All untrusted text goes through textContent only.
  */
 
 export type LinkHandler = (url: string) => void;
 
-const INLINE_TOKEN_RE = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[[^\]]+\]\((https?:\/\/[^\s)]+)\))/g;
+const MAX_INLINE_DEPTH = 6;
 
-function appendInline(parent: HTMLElement, text: string, onLink?: LinkHandler): void {
-  let lastIndex = 0;
-  INLINE_TOKEN_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = INLINE_TOKEN_RE.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parent.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+function findClosing(text: string, marker: string, start: number): number {
+  let idx = start;
+  while (idx < text.length) {
+    if (text[idx] === "`") {
+      const endCode = text.indexOf("`", idx + 1);
+      if (endCode === -1) return -1;
+      idx = endCode + 1;
+      continue;
     }
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      const code = document.createElement("code");
-      code.textContent = token.slice(1, -1);
-      parent.appendChild(code);
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      const strong = document.createElement("strong");
-      strong.textContent = token.slice(2, -2);
-      parent.appendChild(strong);
-    } else if (token.startsWith("*") && token.endsWith("*")) {
-      const em = document.createElement("em");
-      em.textContent = token.slice(1, -1);
-      parent.appendChild(em);
-    } else if (token.startsWith("[")) {
-      const splitIdx = token.indexOf("](");
-      const label = token.slice(1, splitIdx);
-      const href = match[2];
-      if (href && /^https?:\/\//i.test(href)) {
-        const a = document.createElement("a");
-        a.textContent = label;
-        a.href = href;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        if (onLink) {
-          a.addEventListener("click", (ev) => {
-            ev.preventDefault();
-            onLink(href);
-          });
+    if (text[idx] === "\\" && idx + 1 < text.length) {
+      idx += 2;
+      continue;
+    }
+    if (text.startsWith(marker, idx)) {
+      if (marker === "*" && text.startsWith("**", idx)) {
+        const endBold = findClosing(text, "**", idx + 2);
+        if (endBold !== -1) {
+          idx = endBold + 2;
+          continue;
         }
-        parent.appendChild(a);
-      } else {
-        parent.appendChild(document.createTextNode(token));
+      }
+      // Prefer the trailing ** in "***" so "**bold *italic***" closes italic before bold.
+      if (marker === "**" && text[idx + 2] === "*") {
+        let runEnd = idx + 2;
+        while (runEnd < text.length && text[runEnd] === "*") runEnd += 1;
+        return runEnd - 2;
+      }
+      return idx;
+    }
+    idx += 1;
+  }
+  return -1;
+}
+
+function appendInline(parent: HTMLElement, text: string, onLink?: LinkHandler, depth = 0): void {
+  if (!text) return;
+  if (depth >= MAX_INLINE_DEPTH) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+
+  let buf = "";
+  const flush = (): void => {
+    if (buf) {
+      parent.appendChild(document.createTextNode(buf));
+      buf = "";
+    }
+  };
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Escaped pipe or punctuation
+    if (ch === "\\" && i + 1 < text.length && "\\`*_{}[]()#+-.!~|".includes(text[i + 1])) {
+      buf += text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Inline code (verbatim, no recursion)
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      if (end > i + 1) {
+        flush();
+        const code = document.createElement("code");
+        code.textContent = text.slice(i + 1, end);
+        parent.appendChild(code);
+        i = end + 1;
+        continue;
       }
     }
-    lastIndex = INLINE_TOKEN_RE.lastIndex;
+
+    // Safe http(s) link: [label](https://...)
+    if (ch === "[") {
+      const closeBracket = findClosing(text, "]", i + 1);
+      if (closeBracket > i + 1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const href = text.slice(closeBracket + 2, closeParen).trim();
+          if (/^https?:\/\/\S+$/i.test(href)) {
+            flush();
+            const label = text.slice(i + 1, closeBracket);
+            const a = document.createElement("a");
+            a.href = href;
+            a.target = "_blank";
+            a.rel = "noopener noreferrer";
+            appendInline(a, label, onLink, depth + 1);
+            if (onLink) {
+              a.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                onLink(href);
+              });
+            }
+            parent.appendChild(a);
+            i = closeParen + 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Strikethrough: ~~text~~
+    if (text.startsWith("~~", i)) {
+      const end = findClosing(text, "~~", i + 2);
+      if (end > i + 2 && text[i + 2] !== " " && text[end - 1] !== " ") {
+        flush();
+        const del = document.createElement("del");
+        appendInline(del, text.slice(i + 2, end), onLink, depth + 1);
+        parent.appendChild(del);
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Bold: **text**
+    if (text.startsWith("**", i)) {
+      const end = findClosing(text, "**", i + 2);
+      if (end > i + 2 && text[i + 2] !== " " && text[end - 1] !== " ") {
+        flush();
+        const strong = document.createElement("strong");
+        appendInline(strong, text.slice(i + 2, end), onLink, depth + 1);
+        parent.appendChild(strong);
+        i = end + 2;
+        continue;
+      }
+    }
+
+    // Italic: *text* (not **)
+    if (ch === "*" && !text.startsWith("**", i)) {
+      const end = findClosing(text, "*", i + 1);
+      if (end > i + 1 && text[i + 1] !== " " && text[end - 1] !== " " && !text.slice(i + 1, end).includes("\n")) {
+        flush();
+        const em = document.createElement("em");
+        appendInline(em, text.slice(i + 1, end), onLink, depth + 1);
+        parent.appendChild(em);
+        i = end + 1;
+        continue;
+      }
+    }
+
+    buf += ch;
+    i += 1;
   }
 
-  if (lastIndex < text.length) {
-    parent.appendChild(document.createTextNode(text.slice(lastIndex)));
+  flush();
+}
+
+function isHorizontalRule(line: string): boolean {
+  return /^\s*(?:-\s*){3,}$|^\s*(?:\*\s*){3,}$|^\s*(?:_\s*){3,}$/.test(line);
+}
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
   }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(line: string): Array<"left" | "center" | "right" | ""> | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return null;
+  const parts = splitTableRow(trimmed);
+  if (parts.length === 0) return null;
+  const aligns: Array<"left" | "center" | "right" | ""> = [];
+  for (const part of parts) {
+    if (!/^:?-{3,}:?$/.test(part)) return null;
+    const left = part.startsWith(":");
+    const right = part.endsWith(":");
+    if (left && right) aligns.push("center");
+    else if (right) aligns.push("right");
+    else if (left) aligns.push("left");
+    else aligns.push("");
+  }
+  return aligns;
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  const headerLine = lines[idx];
+  const sepLine = lines[idx + 1];
+  if (!headerLine.includes("|")) return false;
+  const aligns = parseTableAlignments(sepLine);
+  if (!aligns) return false;
+  const headers = splitTableRow(headerLine);
+  return headers.length === aligns.length && headers.length >= 1;
 }
 
 export function renderSafeMarkdown(markdown: string, onLink?: LinkHandler): DocumentFragment {
@@ -90,6 +252,62 @@ export function renderSafeMarkdown(markdown: string, onLink?: LinkHandler): Docu
       continue;
     }
 
+    // Horizontal rule
+    if (isHorizontalRule(line)) {
+      frag.appendChild(document.createElement("hr"));
+      i += 1;
+      continue;
+    }
+
+    // GFM Table
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]);
+      const aligns = parseTableAlignments(lines[i + 1])!;
+      i += 2;
+
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const table = document.createElement("table");
+
+      const thead = document.createElement("thead");
+      const headTr = document.createElement("tr");
+      headers.forEach((cellText, colIdx) => {
+        const th = document.createElement("th");
+        const align = aligns[colIdx];
+        if (align) th.style.textAlign = align;
+        appendInline(th, cellText, onLink);
+        headTr.appendChild(th);
+      });
+      thead.appendChild(headTr);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        lines[i].includes("|") &&
+        !lines[i].trimStart().startsWith("```")
+      ) {
+        const rowCells = splitTableRow(lines[i]);
+        const tr = document.createElement("tr");
+        for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+          const td = document.createElement("td");
+          const align = aligns[colIdx];
+          if (align) td.style.textAlign = align;
+          appendInline(td, rowCells[colIdx] ?? "", onLink);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+        i += 1;
+      }
+      if (tbody.childNodes.length > 0) {
+        table.appendChild(tbody);
+      }
+      wrap.appendChild(table);
+      frag.appendChild(wrap);
+      continue;
+    }
+
     // Headings
     const headingMatch = /^(#{1,4})\s+(.+)$/.exec(line.trim());
     if (headingMatch) {
@@ -119,7 +337,7 @@ export function renderSafeMarkdown(markdown: string, onLink?: LinkHandler): Docu
     // Unordered list
     if (/^\s*[-*•]\s+/.test(line)) {
       const ul = document.createElement("ul");
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i]) && !isHorizontalRule(lines[i])) {
         const li = document.createElement("li");
         appendInline(li, lines[i].replace(/^\s*[-*•]\s+/, ""), onLink);
         ul.appendChild(li);
@@ -148,6 +366,8 @@ export function renderSafeMarkdown(markdown: string, onLink?: LinkHandler): Docu
       i < lines.length &&
       lines[i].trim() !== "" &&
       !lines[i].trimStart().startsWith("```") &&
+      !isHorizontalRule(lines[i]) &&
+      !isTableStart(lines, i) &&
       !/^#{1,4}\s+/.test(lines[i].trim()) &&
       !lines[i].trimStart().startsWith(">") &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&

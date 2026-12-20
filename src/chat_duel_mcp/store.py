@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,87 @@ _WINDOWS_RESERVED_NAMES = frozenset(
 )
 
 _TRANSCRIPT_WRITE_LOCK = threading.Lock()
+_LOCK_RETRY_SECONDS = 0.02
+_LOCK_TIMEOUT_SECONDS = 15.0
+
+
+class RoomNotFoundError(ValueError):
+    """Raised when a requested duel room does not exist."""
+
+
+def _row_get(row: sqlite3.Row, key: str, default: Any = None) -> Any:
+    return row[key] if key in row.keys() else default
+
+
+def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 0:
+        return ""
+    sliced = raw[-max_bytes:]
+    # Trim leading UTF-8 continuation bytes so we never split a multibyte character.
+    idx = 0
+    while idx < len(sliced) and (sliced[idx] & 0xC0) == 0x80:
+        idx += 1
+    trimmed = sliced[idx:].decode("utf-8", errors="ignore")
+    nl = trimmed.find("\n")
+    if nl != -1 and nl < len(trimmed) // 2:
+        trimmed = trimmed[nl + 1 :]
+    return trimmed
+
+
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: Path, timeout: float = _LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+    """Zero-dependency cross-platform advisory file lock (msvcrt on Windows, fcntl on POSIX)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    with open(lock_path, "a+b") as fh:
+        fd = fh.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                if os.fstat(fd).st_size == 0:
+                    fh.write(b"\0")
+                    fh.flush()
+            except OSError:
+                pass
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock: {lock_path}")
+                    time.sleep(_LOCK_RETRY_SECONDS)
+            try:
+                yield
+            finally:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring lock: {lock_path}")
+                    time.sleep(_LOCK_RETRY_SECONDS)
+            try:
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
 
 
 def utc_now_iso() -> str:
@@ -268,12 +351,20 @@ def _render_transcript_markdown(
 class DuelStore:
     """Concurrency-safe SQLite WAL store shared across independent MCP server processes."""
 
-    def __init__(self, db_path: str | Path | None = None, transcripts_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        transcripts_dir: str | Path | None = None,
+        *,
+        readonly: bool = False,
+    ) -> None:
         self.db_path = resolve_default_db_path(db_path)
         self.transcripts_dir = resolve_default_transcripts_dir(self.db_path, transcripts_dir)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.transcripts_dir.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self.readonly = bool(readonly)
+        if not self.readonly:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.transcripts_dir.mkdir(parents=True, exist_ok=True)
+            self._init_schema()
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         if readonly:
@@ -288,70 +379,85 @@ class DuelStore:
         return conn
 
     def _init_schema(self) -> None:
-        conn = self._connect()
-        try:
-            conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS rooms (
-                    room_id TEXT PRIMARY KEY,
-                    topic TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'open',
-                    max_rounds INTEGER NOT NULL DEFAULT 4,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    concluded_by TEXT,
-                    outcome TEXT,
-                    verdict TEXT,
-                    transcript_path TEXT,
-                    addenda_json TEXT NOT NULL DEFAULT '[]',
-                    locale TEXT NOT NULL DEFAULT ''
-                );
+        init_lock = self.db_path.with_suffix(".init.lock")
+        deadline = time.monotonic() + 10.0
+        with _cross_process_lock(init_lock):
+            while True:
+                conn = self._connect()
+                try:
+                    mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+                    if mode != "wal":
+                        conn.execute("PRAGMA journal_mode = WAL;")
+                    conn.execute("PRAGMA synchronous = NORMAL;")
+                    conn.executescript(
+                        """
+                        CREATE TABLE IF NOT EXISTS rooms (
+                            room_id TEXT PRIMARY KEY,
+                            topic TEXT NOT NULL DEFAULT '',
+                            status TEXT NOT NULL DEFAULT 'open',
+                            max_rounds INTEGER NOT NULL DEFAULT 4,
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            concluded_by TEXT,
+                            outcome TEXT,
+                            verdict TEXT,
+                            transcript_path TEXT,
+                            addenda_json TEXT NOT NULL DEFAULT '[]',
+                            locale TEXT NOT NULL DEFAULT '',
+                            revision INTEGER NOT NULL DEFAULT 0
+                        );
 
-                CREATE TABLE IF NOT EXISTS participants (
-                    room_id TEXT NOT NULL,
-                    participant_id TEXT NOT NULL,
-                    client_label TEXT NOT NULL DEFAULT '',
-                    model_label TEXT NOT NULL DEFAULT '',
-                    stance TEXT NOT NULL DEFAULT '',
-                    joined_at TEXT NOT NULL,
-                    last_seen_at TEXT NOT NULL,
-                    last_read_seq INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (room_id, participant_id),
-                    FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
-                );
+                        CREATE TABLE IF NOT EXISTS participants (
+                            room_id TEXT NOT NULL,
+                            participant_id TEXT NOT NULL,
+                            client_label TEXT NOT NULL DEFAULT '',
+                            model_label TEXT NOT NULL DEFAULT '',
+                            stance TEXT NOT NULL DEFAULT '',
+                            joined_at TEXT NOT NULL,
+                            last_seen_at TEXT NOT NULL,
+                            last_read_seq INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (room_id, participant_id),
+                            FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+                        );
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    room_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    sender TEXT NOT NULL,
-                    round_num INTEGER NOT NULL,
-                    stance_tag TEXT NOT NULL DEFAULT 'rebuttal',
-                    content TEXT NOT NULL,
-                    agreements_json TEXT NOT NULL DEFAULT '[]',
-                    objections_json TEXT NOT NULL DEFAULT '[]',
-                    created_at TEXT NOT NULL,
-                    UNIQUE(room_id, seq),
-                    FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
-                );
+                        CREATE TABLE IF NOT EXISTS messages (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            room_id TEXT NOT NULL,
+                            seq INTEGER NOT NULL,
+                            sender TEXT NOT NULL,
+                            round_num INTEGER NOT NULL,
+                            stance_tag TEXT NOT NULL DEFAULT 'rebuttal',
+                            content TEXT NOT NULL,
+                            agreements_json TEXT NOT NULL DEFAULT '[]',
+                            objections_json TEXT NOT NULL DEFAULT '[]',
+                            created_at TEXT NOT NULL,
+                            UNIQUE(room_id, seq),
+                            FOREIGN KEY (room_id) REFERENCES rooms(room_id) ON DELETE CASCADE
+                        );
 
-                CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
-                """
-            )
-            # Idempotent schema migrations for pre-v1.1 and v1.1 databases.
-            room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)").fetchall()}
-            if "addenda_json" not in room_cols:
-                conn.execute("ALTER TABLE rooms ADD COLUMN addenda_json TEXT NOT NULL DEFAULT '[]'")
-            if "locale" not in room_cols:
-                conn.execute("ALTER TABLE rooms ADD COLUMN locale TEXT NOT NULL DEFAULT ''")
+                        CREATE INDEX IF NOT EXISTS idx_messages_room_seq ON messages(room_id, seq);
+                        """
+                    )
+                    # Idempotent schema migrations for pre-v1.1, v1.1, and v1.2 databases.
+                    room_cols = {row["name"] for row in conn.execute("PRAGMA table_info(rooms)").fetchall()}
+                    if "addenda_json" not in room_cols:
+                        conn.execute("ALTER TABLE rooms ADD COLUMN addenda_json TEXT NOT NULL DEFAULT '[]'")
+                    if "locale" not in room_cols:
+                        conn.execute("ALTER TABLE rooms ADD COLUMN locale TEXT NOT NULL DEFAULT ''")
+                    if "revision" not in room_cols:
+                        conn.execute("ALTER TABLE rooms ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
 
-            part_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
-            if "model_label" not in part_cols:
-                conn.execute("ALTER TABLE participants ADD COLUMN model_label TEXT NOT NULL DEFAULT ''")
-        finally:
-            conn.close()
+                    part_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
+                    if "model_label" not in part_cols:
+                        conn.execute("ALTER TABLE participants ADD COLUMN model_label TEXT NOT NULL DEFAULT ''")
+                    return
+                except sqlite3.OperationalError as exc:
+                    if ("locked" in str(exc).lower() or "busy" in str(exc).lower()) and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                        continue
+                    raise
+                finally:
+                    conn.close()
 
     def join_room(
         self,
@@ -404,12 +510,12 @@ class DuelStore:
                 created_new = False
                 if topic.strip() and not existing["topic"]:
                     conn.execute(
-                        "UPDATE rooms SET topic = ?, updated_at = ? WHERE room_id = ?",
+                        "UPDATE rooms SET topic = ?, updated_at = ?, revision = revision + 1 WHERE room_id = ?",
                         (topic.strip(), now, norm_room),
                     )
                 if norm_locale and not existing["locale"]:
                     conn.execute(
-                        "UPDATE rooms SET locale = ?, updated_at = ? WHERE room_id = ?",
+                        "UPDATE rooms SET locale = ?, updated_at = ?, revision = revision + 1 WHERE room_id = ?",
                         (norm_locale, now, norm_room),
                     )
                 room_row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
@@ -475,7 +581,10 @@ class DuelStore:
             participants = self._fetch_participants(conn, norm_room)
 
             if room_row["status"] == "open" and len(participants) >= 2:
-                conn.execute("UPDATE rooms SET status = 'active', updated_at = ? WHERE room_id = ?", (now, norm_room))
+                conn.execute(
+                    "UPDATE rooms SET status = 'active', updated_at = ?, revision = revision + 1 WHERE room_id = ?",
+                    (now, norm_room),
+                )
                 room_row = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
 
             conn.execute("COMMIT")
@@ -570,7 +679,7 @@ class DuelStore:
             conn.execute("BEGIN IMMEDIATE")
             room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
             if room is None:
-                raise ValueError(f"Room '{norm_room}' does not exist. Call join_duel first.")
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist. Call join_duel first.")
 
             participant = conn.execute(
                 "SELECT * FROM participants WHERE room_id = ? AND participant_id = ?",
@@ -663,7 +772,8 @@ class DuelStore:
                 (new_seq, now, norm_room, norm_sender),
             )
             conn.execute(
-                "UPDATE rooms SET updated_at = ?, status = CASE WHEN status = 'open' THEN 'active' ELSE status END WHERE room_id = ?",
+                "UPDATE rooms SET updated_at = ?, revision = revision + 1, "
+                "status = CASE WHEN status = 'open' THEN 'active' ELSE status END WHERE room_id = ?",
                 (now, norm_room),
             )
 
@@ -908,7 +1018,7 @@ class DuelStore:
             conn.execute("BEGIN IMMEDIATE")
             room = conn.execute("SELECT 1 FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
             if room is None:
-                raise ValueError(f"Room '{norm_room}' does not exist. Call join_duel first.")
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist. Call join_duel first.")
             cur = conn.execute(
                 "UPDATE participants SET last_seen_at = ? WHERE room_id = ? AND participant_id = ?",
                 (now, norm_room, norm_me),
@@ -929,7 +1039,7 @@ class DuelStore:
             conn.execute("BEGIN IMMEDIATE")
             room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
             if room is None:
-                raise ValueError(f"Room '{norm_room}' does not exist. Call join_duel first.")
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist. Call join_duel first.")
 
             participant = conn.execute(
                 "SELECT * FROM participants WHERE room_id = ? AND participant_id = ?",
@@ -1018,7 +1128,7 @@ class DuelStore:
             conn.execute("BEGIN IMMEDIATE")
             room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
             if room is None:
-                raise ValueError(f"Room '{norm_room}' does not exist.")
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist.")
 
             member = conn.execute(
                 "SELECT 1 FROM participants WHERE room_id = ? AND participant_id = ?",
@@ -1042,7 +1152,8 @@ class DuelStore:
                         outcome = ?,
                         verdict = ?,
                         transcript_path = ?,
-                        updated_at = ?
+                        updated_at = ?,
+                        revision = revision + 1
                     WHERE room_id = ?
                     """,
                     (norm_me, norm_outcome, clean_verdict, transcript_path, now, norm_room),
@@ -1061,12 +1172,12 @@ class DuelStore:
                     )
                     addendum_recorded = True
                     conn.execute(
-                        "UPDATE rooms SET addenda_json = ?, transcript_path = ?, updated_at = ? WHERE room_id = ?",
+                        "UPDATE rooms SET addenda_json = ?, transcript_path = ?, updated_at = ?, revision = revision + 1 WHERE room_id = ?",
                         (json.dumps(addenda, ensure_ascii=False), transcript_path, now, norm_room),
                     )
                 elif not room["transcript_path"]:
                     conn.execute(
-                        "UPDATE rooms SET transcript_path = ? WHERE room_id = ?",
+                        "UPDATE rooms SET transcript_path = ?, revision = revision + 1 WHERE room_id = ?",
                         (transcript_path, norm_room),
                     )
 
@@ -1077,14 +1188,7 @@ class DuelStore:
         finally:
             conn.close()
 
-        # Re-read the latest committed DB snapshot inside a process lock before writing to eliminate micro-races.
-        with _TRANSCRIPT_WRITE_LOCK:
-            latest = self.get_status(norm_room, include_messages=True)
-            out_path = Path(latest["transcript_path"])
-            _atomic_write_text(
-                out_path,
-                _render_transcript_markdown(latest, latest["participants"], latest["messages"], latest["addenda"]),
-            )
+        latest, out_path = self._write_latest_transcript(norm_room)
 
         return {
             "status": "CONCLUDED",
@@ -1109,7 +1213,7 @@ class DuelStore:
         try:
             room = conn.execute("SELECT * FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
             if room is None:
-                raise ValueError(f"Room '{norm_room}' does not exist.")
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist.")
             participants = self._fetch_participants(conn, norm_room)
             messages = self._fetch_messages(conn, norm_room) if include_messages else []
             sender_counts = self._fetch_sender_counts(conn, norm_room)
@@ -1130,8 +1234,9 @@ class DuelStore:
             "concluded_by": room["concluded_by"],
             "outcome": room["outcome"],
             "verdict": room["verdict"],
-            "addenda": json.loads(room["addenda_json"] or "[]"),
+            "addenda": json.loads(_row_get(room, "addenda_json", "[]") or "[]"),
             "transcript_path": room["transcript_path"],
+            "revision": int(_row_get(room, "revision", 0) or 0),
             "created_at": room["created_at"],
             "updated_at": room["updated_at"],
         }
@@ -1175,6 +1280,7 @@ class DuelStore:
                         "participants": [dict(p) for p in p_rows],
                         "outcome": room["outcome"],
                         "transcript_path": room["transcript_path"],
+                        "revision": int(_row_get(room, "revision", 0) or 0),
                         "updated_at": room["updated_at"],
                     }
                 )
@@ -1188,6 +1294,7 @@ class DuelStore:
         locale: str | None = None,
         host_locale: str | None = None,
         max_payload_bytes: int = OVERVIEW_MAX_PAYLOAD_BYTES,
+        include_markdown: bool = True,
     ) -> dict[str, Any]:
         """Return a self-contained, localized snapshot for Antigravity MCP App and CLI watch viewer."""
         rooms = self.list_rooms(limit=30)
@@ -1266,7 +1373,11 @@ class DuelStore:
             p["seconds_since_seen"] = idle_sec
             enriched_participants.append(p)
 
-        markdown = _render_transcript_markdown(status, enriched_participants, messages, addenda, locale=resolved)
+        markdown = (
+            _render_transcript_markdown(status, enriched_participants, messages, addenda, locale=resolved)
+            if include_markdown
+            else ""
+        )
         room_meta = {
             "room_id": status["room_id"],
             "topic": status["topic"],
@@ -1279,6 +1390,7 @@ class DuelStore:
             "outcome": status["outcome"],
             "verdict": status["verdict"],
             "transcript_path": status["transcript_path"],
+            "revision": status["revision"],
             "created_at": status["created_at"],
             "updated_at": status["updated_at"],
         }
@@ -1297,46 +1409,89 @@ class DuelStore:
             "server_time": utc_now_iso(),
         }
 
-        # Guard against Antigravity's 1 MiB trajectory CallToolResult ceiling.
-        encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        if encoded_size > max_payload_bytes:
-            payload["truncated"] = True
-            payload["markdown"] = payload["markdown"][-120_000:]
-            trimmed_msgs = [dict(m) for m in messages]
-            for i in range(len(trimmed_msgs)):
-                if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= max_payload_bytes:
-                    break
-                if len(trimmed_msgs[i]["content"]) > 400:
-                    trimmed_msgs[i]["content"] = trimmed_msgs[i]["content"][:400] + "\n\n... [truncated]"
-                    payload["messages"] = trimmed_msgs
-            while len(trimmed_msgs) > 4 and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
-                trimmed_msgs.pop(0)
+        # Guard against Antigravity's 1 MiB trajectory CallToolResult ceiling using O(n) size accounting.
+        if max_payload_bytes > 0:
+            encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            if encoded_size > max_payload_bytes:
+                payload["truncated"] = True
+                if payload["markdown"]:
+                    md_budget = min(120_000, max(1000, max_payload_bytes // 3))
+                    old_md_bytes = len(json.dumps(payload["markdown"], ensure_ascii=False).encode("utf-8"))
+                    payload["markdown"] = _tail_utf8_bytes(payload["markdown"], md_budget)
+                    new_md_bytes = len(json.dumps(payload["markdown"], ensure_ascii=False).encode("utf-8"))
+                    encoded_size -= old_md_bytes - new_md_bytes
+
+                trimmed_msgs = [dict(m) for m in messages]
                 payload["messages"] = trimmed_msgs
+                for i in range(len(trimmed_msgs)):
+                    if encoded_size <= max_payload_bytes:
+                        break
+                    content = trimmed_msgs[i]["content"]
+                    if len(content) > 400:
+                        old_bytes = len(json.dumps(content, ensure_ascii=False).encode("utf-8"))
+                        new_content = content[:400] + "\n\n... [truncated]"
+                        new_bytes = len(json.dumps(new_content, ensure_ascii=False).encode("utf-8"))
+                        trimmed_msgs[i]["content"] = new_content
+                        encoded_size -= old_bytes - new_bytes
+
+                while len(trimmed_msgs) > 4 and encoded_size > max_payload_bytes:
+                    removed = trimmed_msgs.pop(0)
+                    encoded_size -= len(json.dumps(removed, ensure_ascii=False).encode("utf-8")) + 1
+
+                # Final exact check against JSON separator / flag overhead.
+                while len(trimmed_msgs) > 4 and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
+                    trimmed_msgs.pop(0)
 
         return payload
 
-    def export_transcript(self, room_id: str, locale: str | None = None) -> Path:
-        with _TRANSCRIPT_WRITE_LOCK:
-            status = self.get_status(room_id, include_messages=True)
-            existing_path = status.get("transcript_path")
-            out_path = Path(existing_path) if existing_path else _allocate_transcript_path(self.transcripts_dir, status["room_id"])
+    def _transcript_lock_path(self) -> Path:
+        return self.db_path.with_suffix(".transcript.lock")
+
+    def _write_latest_transcript(self, norm_room: str, locale: str | None = None) -> tuple[dict[str, Any], Path]:
+        if self.readonly:
+            raise ValueError("Cannot write transcript from a readonly DuelStore.")
+        with _TRANSCRIPT_WRITE_LOCK, _cross_process_lock(self._transcript_lock_path()):
+            latest = self.get_status(norm_room, include_messages=True)
+            if not latest.get("transcript_path"):
+                raise ValueError(f"Room '{norm_room}' has no allocated transcript_path.")
+            out_path = Path(latest["transcript_path"])
             _atomic_write_text(
                 out_path,
                 _render_transcript_markdown(
-                    status,
-                    status["participants"],
-                    status["messages"],
-                    status.get("addenda"),
+                    latest,
+                    latest["participants"],
+                    latest["messages"],
+                    latest.get("addenda"),
                     locale=locale,
                 ),
             )
-            if not existing_path:
-                conn = self._connect()
-                try:
-                    conn.execute("UPDATE rooms SET transcript_path = ? WHERE room_id = ?", (str(out_path), status["room_id"]))
-                finally:
-                    conn.close()
-            return out_path
+            return latest, out_path
+
+    def export_transcript(self, room_id: str, locale: str | None = None) -> Path:
+        if self.readonly:
+            raise ValueError("Cannot export transcript from a readonly DuelStore.")
+        norm_room = normalize_room_id(room_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            room = conn.execute("SELECT room_id, transcript_path FROM rooms WHERE room_id = ?", (norm_room,)).fetchone()
+            if room is None:
+                raise RoomNotFoundError(f"Room '{norm_room}' does not exist.")
+            if not room["transcript_path"]:
+                allocated = str(_allocate_transcript_path(self.transcripts_dir, room["room_id"]))
+                conn.execute(
+                    "UPDATE rooms SET transcript_path = ?, revision = revision + 1 WHERE room_id = ?",
+                    (allocated, room["room_id"]),
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        _, out_path = self._write_latest_transcript(norm_room, locale=locale)
+        return out_path
 
     @staticmethod
     def _all_participants_reached_limit(

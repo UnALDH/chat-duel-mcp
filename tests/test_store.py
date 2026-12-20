@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from chat_duel_mcp.i18n import detect_locale_heuristic, resolve_locale
-from chat_duel_mcp.store import DuelStore, normalize_room_id
+from chat_duel_mcp.store import DuelStore, RoomNotFoundError, normalize_room_id
 
 
 class DuelStoreTests(unittest.TestCase):
@@ -261,7 +261,90 @@ class DuelStoreTests(unittest.TestCase):
         migrated = DuelStore(db_path=old_db, transcripts_dir=self.root / "legacy_tr")
         status = migrated.get_status("legacy-1")
         self.assertEqual(status["locale"], "")
+        self.assertEqual(status["revision"], 0)
         self.assertEqual(status["participants"][0]["model_label"], "")
+
+    def test_v13_room_not_found_revision_readonly_and_on_demand_markdown(self) -> None:
+        missing_db = self.root / "never_created" / "duels.db"
+        ro_missing = DuelStore(db_path=missing_db, readonly=True)
+        self.assertFalse(missing_db.exists())
+        self.assertFalse(missing_db.parent.exists())
+
+        with self.assertRaises(RoomNotFoundError):
+            self.store.get_status("no-such-room")
+        with self.assertRaises(RoomNotFoundError):
+            self.store.export_transcript("no-such-room")
+
+        self.store.join_room("rev-1", participant_id="a", locale="zh", topic="版本测试")
+        self.store.join_room("rev-1", participant_id="b")
+        s1 = self.store.get_status("rev-1")
+        self.assertGreaterEqual(s1["revision"], 1)
+
+        self.store.send_and_wait("rev-1", "a", "中文长文本" * 500, stance_tag="opening", wait_seconds=1)
+        s2 = self.store.get_status("rev-1")
+        self.assertGreater(s2["revision"], s1["revision"])
+
+        ro = DuelStore(db_path=self.root / "duels.db", readonly=True)
+        compact = ro.get_overview_snapshot(room_id="rev-1", include_markdown=False)
+        self.assertEqual(compact["markdown"], "")
+        self.assertEqual(compact["room"]["revision"], s2["revision"])
+        full = ro.get_overview_snapshot(room_id="rev-1", include_markdown=True)
+        self.assertIn("Chat Duel 辩论纪要", full["markdown"])
+
+        # Multibyte UTF-8 truncation must succeed without broken encoding.
+        tiny = ro.get_overview_snapshot(room_id="rev-1", include_markdown=True, max_payload_bytes=2000)
+        self.assertTrue(tiny["truncated"])
+        tiny["markdown"].encode("utf-8")
+
+        # Readonly store must reject write operations.
+        with self.assertRaises(ValueError):
+            ro.export_transcript("rev-1")
+
+    def test_v13_concurrent_conclude_and_export_preserve_addendum(self) -> None:
+        self.store.join_room("xproc", participant_id="a", locale="en")
+        self.store.join_room("xproc", participant_id="b")
+        self.store.send_and_wait("xproc", "a", "Proposal A", wait_seconds=1)
+        self.store.wait_for_peer("xproc", "b", wait_seconds=1)
+        self.store.send_and_wait("xproc", "b", "Proposal B", wait_seconds=1)
+
+        # Spawn concurrent conclude + export calls using independent DuelStore instances.
+        errors: list[Exception] = []
+        results: list[dict] = []
+        res_lock = threading.Lock()
+
+        def worker(pid: str, verdict: str) -> None:
+            try:
+                local_store = DuelStore(db_path=self.root / "duels.db", transcripts_dir=self.root / "transcripts")
+                res = local_store.conclude_room("xproc", pid, outcome="deadlock", verdict=verdict)
+                with res_lock:
+                    results.append(res)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def exporter() -> None:
+            try:
+                local_store = DuelStore(db_path=self.root / "duels.db", transcripts_dir=self.root / "transcripts")
+                local_store.export_transcript("xproc")
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=("a", "Verdict Alpha")),
+            threading.Thread(target=worker, args=("b", "Verdict Beta")),
+            threading.Thread(target=exporter),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        paths = {r["transcript_path"] for r in results}
+        self.assertEqual(len(paths), 1)
+        final_md = Path(next(iter(paths))).read_text(encoding="utf-8")
+        self.assertIn("Verdict Alpha", final_md)
+        self.assertIn("Verdict Beta", final_md)
 
 
 if __name__ == "__main__":
