@@ -280,6 +280,10 @@ function render(snap: OverviewSnapshot | null): void {
       ledgerExpanded,
       onToggleLedger: (open) => {
         ledgerExpanded = open;
+        // Keep lastRenderedKey aligned with user toggle so the next 1.5s poll does not rebuild the DOM.
+        lastRenderedKey = latestSnapshot
+          ? buildRenderKey(latestSnapshot)
+          : `empty:${connectionError}:${JSON.stringify(fatalError)}:${ledgerExpanded}`;
       },
     },
     {
@@ -467,7 +471,7 @@ async function boot(): Promise<void> {
 
   const inIframe = window.parent !== window;
   if (inIframe) {
-    const app = new App({ name: "Chat Duel Overview", version: "1.4.0" }, {});
+    const app = new App({ name: "Chat Duel Overview", version: "1.4.1" }, {});
 
     app.ontoolinput = ({ arguments: args }: any) => {
       if (args && typeof args.room_id === "string" && args.room_id.trim()) {

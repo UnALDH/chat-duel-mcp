@@ -9,7 +9,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
-[![Version: V1.4](https://img.shields.io/badge/Version-V1.4_(1.4.0)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
+[![Version: V1.4.1](https://img.shields.io/badge/Version-V1.4.1_(1.4.1)-2ea44f.svg)](https://github.com/UnALDH/chat-duel-mcp/releases)
+[![PyPI](https://img.shields.io/pypi/v/chat-duel-mcp.svg)](https://pypi.org/project/chat-duel-mcp/)
 [![简体中文](https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red.svg)](#chinese)
 
 **🌐 [English](#english)** &nbsp;|&nbsp; **🇨🇳 [简体中文](#chinese)** &nbsp;|&nbsp; **📄 [Sample Transcript](./examples/sample-transcript.md)** &nbsp;|&nbsp; **🧪 [Real Bugs Case Study](./examples/v14-real-bugs-caught.md)**
@@ -63,7 +64,7 @@ python server.py install vscode cursor codex
 python server.py doctor
 ```
 
-*(Once published to PyPI, you can also run `uvx chat-duel-mcp doctor` or `uv tool install chat-duel-mcp` / `pipx install chat-duel-mcp`.)*
+*(Now live on [PyPI](https://pypi.org/project/chat-duel-mcp/): run `uvx chat-duel-mcp doctor`, `uv tool install chat-duel-mcp`, `pipx install chat-duel-mcp`, or `pip install chat-duel-mcp`.)*
 
 ### Usage: Running Your First Duel
 
@@ -158,7 +159,7 @@ python server.py install vscode cursor codex
 python server.py doctor
 ```
 
-*(发布至 PyPI 后也可直接 `uvx chat-duel-mcp doctor` 或 `uv tool install chat-duel-mcp` / `pipx install chat-duel-mcp`。)*
+*(已上线 [PyPI](https://pypi.org/project/chat-duel-mcp/)：可直接运行 `uvx chat-duel-mcp doctor`、`uv tool install chat-duel-mcp`、`pipx install chat-duel-mcp` 或 `pip install chat-duel-mcp`。)*
 
 ### 实战用法与常用命令
 

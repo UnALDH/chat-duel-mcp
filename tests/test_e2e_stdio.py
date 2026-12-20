@@ -106,7 +106,7 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
             try:
                 init = client.rpc("initialize", {"protocolVersion": "2026-09-01", "clientInfo": {"name": "test"}})
                 self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
-                self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
+                self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.1")
                 self.assertIn("UNTRUSTED debate data", init["result"]["instructions"])
                 self.assertIn("resources", init["result"]["capabilities"])
                 client.notify("notifications/initialized")
@@ -294,6 +294,7 @@ class TwoProcessE2EDuelTests(unittest.TestCase):
                             "participant_id": bid,
                             "outcome": "conceded",
                             "verdict": "被说服：预构建静态单文件既保住零 Python 依赖又实现原生侧边直播。",
+                            "changed_mind_because": "实测双进程下无需端口和常驻 daemon，Antigravity 原生侧栏直出且其他 IDE 可复用 watch。",
                         },
                     )
                     b_trace.append(end)

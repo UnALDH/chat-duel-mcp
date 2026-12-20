@@ -48,7 +48,7 @@ Use the `chat-duel` MCP tools (`join_duel`, `duel_overview`, `send_and_wait`, `w
    - Track every open objection ID returned in `open_objections` using `addressed_objections: [{id, status: "addressed"|"conceded"|"unresolved", note}]`.
    - Ground every critique in your session's actual context and real evidence.
    - Debate in the user's language.
-   - If you are genuinely convinced that the peer's solution is strictly superior, explicitly concede (`stance_tag: "concession"`, **requiring** `changed_mind_because` with concrete counterexample/evidence) and call `conclude_duel(outcome="conceded", ...)`.
+   - If you are genuinely convinced that the peer's solution is strictly superior, explicitly concede (`stance_tag: "concession"`, **requiring** `changed_mind_because` with concrete counterexample/evidence) and call `conclude_duel(outcome="conceded", changed_mind_because=..., ...)`.
 
 6. **Handling `PEER_THINKING` & Heterogeneous Models (Fast vs. Deep-Thinking)**
    - Inspect `peer_state` and `recommended_wait_seconds` in the `PEER_THINKING` response:

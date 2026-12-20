@@ -56,7 +56,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = data["project"]
         self.assertEqual(project["version"], __version__)
-        self.assertEqual(project["version"], "1.4.0")
+        self.assertEqual(project["version"], "1.4.1")
         self.assertIsInstance(project["keywords"], list)
         self.assertIsInstance(project["classifiers"], list)
         self.assertEqual(project["dependencies"], [])
@@ -175,7 +175,7 @@ class PackagingAndInstallerTests(unittest.TestCase):
             rc = cli_main(["status", "--db", str(missing_db)])
         self.assertEqual(rc, 0)
         self.assertFalse(missing_db.exists())
-        self.assertEqual(json.loads(buf.getvalue())["version"], "1.4.0")
+        self.assertEqual(json.loads(buf.getvalue())["version"], "1.4.1")
 
         # Create a room and test `transcript --lang fr`
         db_path = self.fake_home / "duels.db"
@@ -258,6 +258,21 @@ class PackagingAndInstallerTests(unittest.TestCase):
         with redirect_stdout(out_prune):
             self.assertEqual(cli_main(["prune", "--older-than", "30", "--db", str(db_path)]), 0)
         self.assertEqual(json.loads(out_prune.getvalue())["deleted_count"], 0)
+
+    def test_v141_doctor_wal_no_temp_fallback_when_no_ancestor(self) -> None:
+        from chat_duel_mcp.doctor import _check_sqlite_wal
+
+        with mock.patch("chat_duel_mcp.doctor._find_existing_ancestor", return_value=None):
+            res = _check_sqlite_wal(self.fake_home / "nonexistent" / "duels.db")
+        self.assertFalse(res["ok"])
+        self.assertIn("no existing writable ancestor", res["detail"])
+
+        # Non-existent subdir under an existing dir probes that ancestor (never system temp dir).
+        sub_db = self.fake_home / "new-subdir" / "duels.db"
+        res2 = _check_sqlite_wal(sub_db)
+        self.assertTrue(res2["ok"])
+        self.assertIn(f"probe_dir={self.fake_home}", res2["detail"])
+        self.assertIn("target_dir_exists=False", res2["detail"])
 
 
 if __name__ == "__main__":

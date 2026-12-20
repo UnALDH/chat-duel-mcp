@@ -412,6 +412,13 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
                             "and any unresolved disagreements requiring human decision."
                         ),
                     },
+                    "changed_mind_because": {
+                        "type": "string",
+                        "description": (
+                            "Required when outcome='conceded': concrete counterexample or evidence that convinced you "
+                            "(mirrors send_and_wait stance_tag='concession')."
+                        ),
+                    },
                 },
                 "required": ["room_id", "participant_id", "outcome", "verdict"],
             },
@@ -537,6 +544,7 @@ def build_tool_registry(store: DuelStore) -> tuple[list[dict[str, Any]], dict[st
             participant_id=_require_str(args, "participant_id"),
             outcome=_require_str(args, "outcome"),
             verdict=_require_str(args, "verdict"),
+            changed_mind_because=_optional_str(args, "changed_mind_because", default="") or "",
         )
 
     def _get_duel_status(args: dict[str, Any], _cancel: threading.Event | None) -> dict[str, Any]:

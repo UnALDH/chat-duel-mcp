@@ -427,9 +427,11 @@ class DuelStoreTests(unittest.TestCase):
         self.assertTrue(rb["blind_unlocked"])
         self.assertEqual(rb["new_messages"][0]["content"], "Secret proposal A")
 
-        # A now wakes up and receives B's Round 1.
+        # A now wakes up and receives B's Round 1 with symmetric blind_unlocked signal.
         wa = self.store.wait_for_peer("blind-1", "a", wait_seconds=1)
         self.assertEqual(wa["status"], "PEER_REPLIED")
+        self.assertTrue(wa["blind_unlocked"])
+        self.assertIn("Blind opening unlocked!", wa["next_action"])
         self.assertEqual(wa["new_messages"][0]["content"], "Secret proposal B")
 
         ov2 = self.store.get_overview_snapshot(room_id="blind-1", include_markdown=True)
@@ -466,6 +468,41 @@ class DuelStoreTests(unittest.TestCase):
         self.assertTrue(res["deleted"])
         self.assertTrue(res["transcript_deleted"])
         self.assertFalse(tr2.exists())
+
+    def test_v141_conceded_requires_reason_and_ledger_payload_budget(self) -> None:
+        self.store.join_room("conc-1", participant_id="a", locale="en")
+        self.store.join_room("conc-1", participant_id="b")
+        self.store.send_and_wait("conc-1", "a", "Proposal A", stance_tag="opening", wait_seconds=1)
+        self.store.wait_for_peer("conc-1", "b", wait_seconds=1)
+
+        with self.assertRaises(ValueError):
+            self.store.conclude_room("conc-1", "b", outcome="conceded", verdict="You win")
+
+        done = self.store.conclude_room(
+            "conc-1",
+            "b",
+            outcome="conceded",
+            verdict="Adopt A",
+            changed_mind_because="Benchmarks showed 3x lower lock contention.",
+        )
+        self.assertEqual(done["changed_mind_because"], "Benchmarks showed 3x lower lock contention.")
+        md = Path(done["transcript_path"]).read_text(encoding="utf-8")
+        self.assertIn("Benchmarks showed 3x lower lock contention.", md)
+
+        # Addendum with outcome='conceded' must also require changed_mind_because.
+        with self.assertRaises(ValueError):
+            self.store.conclude_room("conc-1", "a", outcome="conceded", verdict="Me too")
+
+        # Ledger trimming keeps overview snapshot within payload budget.
+        self.store.join_room("big-ledger", participant_id="a", locale="en", max_rounds=10)
+        self.store.join_room("big-ledger", participant_id="b")
+        huge_objs = [f"Obj {i}: " + ("Z" * 500) for i in range(15)]
+        self.store.send_and_wait("big-ledger", "a", "Body", objections=huge_objs, agreements=huge_objs[:6], wait_seconds=1)
+        snap = self.store.get_overview_snapshot(room_id="big-ledger", include_markdown=False, max_payload_bytes=8000)
+        self.assertTrue(snap["truncated"])
+        self.assertTrue(snap["ledger"].get("truncated"))
+        import json
+        self.assertLessEqual(len(json.dumps(snap, ensure_ascii=False).encode("utf-8")), 8000)
 
 
 if __name__ == "__main__":

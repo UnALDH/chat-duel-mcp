@@ -1,7 +1,7 @@
 {
   "name": "chat-duel-overview-ui",
   "private": true,
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Build-only frontend workspace that compiles the single-file overview.html MCP App + Watch UI.",
   "type": "module",
   "scripts": {

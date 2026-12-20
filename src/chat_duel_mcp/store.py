@@ -293,7 +293,8 @@ class DuelStore:
                             locale TEXT NOT NULL DEFAULT '',
                             revision INTEGER NOT NULL DEFAULT 0,
                             blind_opening INTEGER NOT NULL DEFAULT 0,
-                            next_objection_seq INTEGER NOT NULL DEFAULT 1
+                            next_objection_seq INTEGER NOT NULL DEFAULT 1,
+                            concluded_reason TEXT NOT NULL DEFAULT ''
                         );
 
                         CREATE TABLE IF NOT EXISTS participants (
@@ -342,6 +343,8 @@ class DuelStore:
                         conn.execute("ALTER TABLE rooms ADD COLUMN blind_opening INTEGER NOT NULL DEFAULT 0")
                     if "next_objection_seq" not in room_cols:
                         conn.execute("ALTER TABLE rooms ADD COLUMN next_objection_seq INTEGER NOT NULL DEFAULT 1")
+                    if "concluded_reason" not in room_cols:
+                        conn.execute("ALTER TABLE rooms ADD COLUMN concluded_reason TEXT NOT NULL DEFAULT ''")
 
                     part_cols = {row["name"] for row in conn.execute("PRAGMA table_info(participants)").fetchall()}
                     if "model_label" not in part_cols:
@@ -1020,6 +1023,8 @@ class DuelStore:
             cursor = int(participant["last_read_seq"])
             unread = [m for m in all_msgs if m["seq"] > cursor and m["sender"] != norm_me]
             if unread:
+                my_r1_exists = any(m["sender"] == norm_me and int(m["round"]) == 1 for m in all_msgs)
+                blind_unlocked_now = blind_enabled and my_r1_exists and any(int(m["round"]) == 1 for m in unread)
                 latest_seq = max(m["seq"] for m in unread)
                 conn.execute(
                     "UPDATE participants SET last_read_seq = MAX(last_read_seq, ?) WHERE room_id = ? AND participant_id = ?",
@@ -1033,7 +1038,7 @@ class DuelStore:
                 limit_hit = self._all_participants_reached_limit(participant_ids, sender_counts, max_rounds)
                 open_objections = build_objection_ledger(all_msgs)["unresolved"]
                 conn.execute("COMMIT")
-                return {
+                resp: dict[str, Any] = {
                     "status": "ROUND_LIMIT_REACHED" if limit_hit else "PEER_REPLIED",
                     "room_id": norm_room,
                     "participant_id": norm_me,
@@ -1044,8 +1049,14 @@ class DuelStore:
                     "round_limit_reached": limit_hit,
                     "new_messages": unread,
                     "open_objections": open_objections,
-                    "next_action": self._reply_guidance(my_turns, max_rounds, limit_hit, open_objections),
+                    "next_action": (
+                        ("Blind opening unlocked! Both Round 1 statements are now visible. " if blind_unlocked_now else "")
+                        + self._reply_guidance(my_turns, max_rounds, limit_hit, open_objections)
+                    ),
                 }
+                if blind_unlocked_now:
+                    resp["blind_unlocked"] = True
+                return resp
 
             conn.execute("COMMIT")
             return None
@@ -1061,6 +1072,7 @@ class DuelStore:
         participant_id: str,
         outcome: str,
         verdict: str,
+        changed_mind_because: str = "",
     ) -> dict[str, Any]:
         norm_room = normalize_room_id(room_id)
         norm_me = normalize_participant_name(participant_id)
@@ -1073,6 +1085,11 @@ class DuelStore:
         clean_verdict = (verdict or "").strip()
         if not clean_verdict:
             raise ValueError("verdict must not be empty.")
+        clean_reason = (changed_mind_because or "").strip()[:600]
+        if norm_outcome == "conceded" and not clean_reason:
+            raise ValueError(
+                "When outcome is 'conceded', provide 'changed_mind_because' explaining the concrete counterexample or evidence."
+            )
 
         now = utc_now_iso()
         addendum_recorded = False
@@ -1105,25 +1122,27 @@ class DuelStore:
                         concluded_by = ?,
                         outcome = ?,
                         verdict = ?,
+                        concluded_reason = ?,
                         transcript_path = ?,
                         updated_at = ?,
                         revision = revision + 1
                     WHERE room_id = ?
                     """,
-                    (norm_me, norm_outcome, clean_verdict, transcript_path, now, norm_room),
+                    (norm_me, norm_outcome, clean_verdict, clean_reason, transcript_path, now, norm_room),
                 )
             else:
                 transcript_path = room["transcript_path"] or str(allocate_transcript_path(self.transcripts_dir, norm_room))
                 already_has_sender = any(a.get("participant_id") == norm_me for a in addenda)
                 if norm_me != room["concluded_by"] and not already_has_sender:
-                    addenda.append(
-                        {
-                            "participant_id": norm_me,
-                            "outcome": norm_outcome,
-                            "verdict": clean_verdict,
-                            "recorded_at": now,
-                        }
-                    )
+                    entry: dict[str, Any] = {
+                        "participant_id": norm_me,
+                        "outcome": norm_outcome,
+                        "verdict": clean_verdict,
+                        "recorded_at": now,
+                    }
+                    if clean_reason:
+                        entry["changed_mind_because"] = clean_reason
+                    addenda.append(entry)
                     addendum_recorded = True
                     conn.execute(
                         "UPDATE rooms SET addenda_json = ?, transcript_path = ?, updated_at = ?, revision = revision + 1 WHERE room_id = ?",
@@ -1151,6 +1170,7 @@ class DuelStore:
             "concluded_by": latest["concluded_by"],
             "outcome": latest["outcome"],
             "verdict": latest["verdict"],
+            "changed_mind_because": latest["changed_mind_because"],
             "addenda": latest["addenda"],
             "total_messages": latest["total_messages"],
             "transcript_path": str(out_path),
@@ -1200,6 +1220,7 @@ class DuelStore:
             "concluded_by": room["concluded_by"],
             "outcome": room["outcome"],
             "verdict": room["verdict"],
+            "changed_mind_because": str(_row_get(room, "concluded_reason", "") or ""),
             "addenda": json.loads(_row_get(room, "addenda_json", "[]") or "[]"),
             "transcript_path": room["transcript_path"],
             "revision": int(_row_get(room, "revision", 0) or 0),
@@ -1316,6 +1337,7 @@ class DuelStore:
             "concluded_by": status["concluded_by"],
             "outcome": status["outcome"],
             "verdict": status["verdict"],
+            "changed_mind_because": status["changed_mind_because"],
             "transcript_path": status["transcript_path"],
             "revision": status["revision"],
             "created_at": status["created_at"],
@@ -1361,12 +1383,58 @@ class DuelStore:
                         trimmed_msgs[i]["content"] = new_content
                         encoded_size -= old_bytes - new_bytes
 
+                # Also bound ledger size when long objections/agreements push payload past the ceiling.
+                if encoded_size > max_payload_bytes:
+                    trimmed_ledger: dict[str, Any] = {
+                        "items": [],
+                        "unresolved": [dict(x) for x in ledger.get("unresolved", [])],
+                        "resolved": [dict(x) for x in ledger.get("resolved", [])],
+                        "agreements": [dict(x) for x in ledger.get("agreements", [])],
+                        "truncated": True,
+                    }
+                    payload["ledger"] = trimmed_ledger
+                    for bucket in ("unresolved", "resolved", "agreements"):
+                        for item in trimmed_ledger[bucket]:
+                            if len(item.get("text", "")) > 240:
+                                item["text"] = item["text"][:240] + "..."
+                            if len(item.get("note", "")) > 160:
+                                item["note"] = item["note"][:160] + "..."
+                    encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+                    for bucket in ("agreements", "resolved", "unresolved"):
+                        while trimmed_ledger[bucket] and encoded_size > max_payload_bytes:
+                            removed = trimmed_ledger[bucket].pop()
+                            encoded_size -= len(json.dumps(removed, ensure_ascii=False).encode("utf-8")) + 1
+                    trimmed_ledger["items"] = trimmed_ledger["unresolved"] + trimmed_ledger["resolved"]
+
+                # If oversized objections/agreements inside retained messages still exceed budget, trim them too.
+                if encoded_size > max_payload_bytes:
+                    for msg in trimmed_msgs:
+                        if msg.get("agreements"):
+                            msg["agreements"] = []
+                        if msg.get("objections"):
+                            msg["objections"] = []
+                        if msg.get("objection_items"):
+                            msg["objection_items"] = []
+                        if msg.get("addressed_objections"):
+                            msg["addressed_objections"] = []
+                    encoded_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
                 while len(trimmed_msgs) > 4 and encoded_size > max_payload_bytes:
                     removed = trimmed_msgs.pop(0)
                     encoded_size -= len(json.dumps(removed, ensure_ascii=False).encode("utf-8")) + 1
 
                 while len(trimmed_msgs) > 4 and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
                     trimmed_msgs.pop(0)
+
+                # Last-resort exact trim on ledger buckets to guarantee payload stays within budget.
+                if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
+                    led = payload["ledger"]
+                    for bucket in ("agreements", "resolved", "unresolved"):
+                        while led[bucket] and len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_payload_bytes:
+                            led[bucket].pop()
+                    led["items"] = led["unresolved"] + led["resolved"]
+                    led["truncated"] = True
 
         return payload
 
@@ -1423,16 +1491,17 @@ class DuelStore:
     def _unlink_transcript_if_owned(self, transcript_path: str | None) -> bool:
         if not transcript_path:
             return False
-        try:
-            candidate = Path(transcript_path).resolve()
-            root = self.transcripts_dir.resolve()
-            candidate.relative_to(root)
-            if candidate.exists() and candidate.is_file():
-                candidate.unlink()
-                return True
-        except (ValueError, OSError):
+        with _TRANSCRIPT_WRITE_LOCK, cross_process_lock(self._transcript_lock_path()):
+            try:
+                candidate = Path(transcript_path).resolve()
+                root = self.transcripts_dir.resolve()
+                candidate.relative_to(root)
+                if candidate.exists() and candidate.is_file():
+                    candidate.unlink()
+                    return True
+            except (ValueError, OSError):
+                return False
             return False
-        return False
 
     def delete_room(self, room_id: str, *, delete_transcript: bool = False) -> dict[str, Any]:
         if self.readonly:
@@ -1588,6 +1657,7 @@ class DuelStore:
             "concluded_by": room["concluded_by"],
             "outcome": room["outcome"],
             "verdict": room["verdict"],
+            "changed_mind_because": str(_row_get(room, "concluded_reason", "") or ""),
             "addenda": json.loads(_row_get(room, "addenda_json", "[]") or "[]"),
             "total_messages": len(messages),
             "transcript_path": room["transcript_path"],

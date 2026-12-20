@@ -120,6 +120,8 @@ def render_transcript_markdown(
                 room["verdict"],
             ]
         )
+        if room.get("changed_mind_because"):
+            lines.extend(["", f"**{t['changed_mind_label']}:** {room['changed_mind_because']}"])
 
     if addenda:
         lines.extend(["", f"## {t['peer_addendum']}", ""])
@@ -130,6 +132,8 @@ def render_transcript_markdown(
             )
             lines.append("")
             lines.append(item.get("verdict", ""))
+            if item.get("changed_mind_because"):
+                lines.extend(["", f"**{t['changed_mind_label']}:** {item['changed_mind_because']}"])
             lines.append("")
 
     lines.extend(["", f"## {t['debate_log']}", ""])

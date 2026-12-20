@@ -38,8 +38,26 @@ def _check_assets() -> dict[str, Any]:
     }
 
 
+def _find_existing_ancestor(path: Path) -> Path | None:
+    cur = path
+    while True:
+        if cur.exists():
+            return cur if cur.is_dir() else None
+        parent = cur.parent
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def _check_sqlite_wal(db_path: Path) -> dict[str, Any]:
-    probe_parent = db_path.parent if db_path.parent.exists() else Path(tempfile.gettempdir())
+    target_dir = db_path.parent
+    probe_parent = _find_existing_ancestor(target_dir)
+    if probe_parent is None:
+        return {
+            "name": "sqlite_wal",
+            "ok": False,
+            "detail": f"target_dir={target_dir} has no existing writable ancestor directory (unmounted drive or invalid path).",
+        }
     try:
         with tempfile.TemporaryDirectory(dir=str(probe_parent)) as tmp:
             probe_db = Path(tmp) / "wal_probe.db"
@@ -55,13 +73,16 @@ def _check_sqlite_wal(db_path: Path) -> dict[str, Any]:
             return {
                 "name": "sqlite_wal",
                 "ok": ok,
-                "detail": f"journal_mode={mode}, target_dir={probe_parent}",
+                "detail": (
+                    f"journal_mode={mode}, target_dir={target_dir}, "
+                    f"probe_dir={probe_parent}, target_dir_exists={target_dir.exists()}"
+                ),
             }
     except Exception as exc:
         return {
             "name": "sqlite_wal",
             "ok": False,
-            "detail": f"{type(exc).__name__}: {exc}",
+            "detail": f"{type(exc).__name__} in {probe_parent} (target_dir={target_dir}): {exc}",
         }
 
 
